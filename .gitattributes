@@ -1,0 +1,8 @@
+# Everything in this repo runs inside Linux (build container, live image),
+# so force LF endings even on Windows checkouts.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.iso binary
+*.gguf binary
+*.fd binary
+*.png binary

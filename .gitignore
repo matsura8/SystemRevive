@@ -1,0 +1,18 @@
+# Build outputs
+/out/
+*.iso
+*.iso.sha256
+*.minisig
+
+# Test run artifacts
+/tests/vm/runs/
+
+# Models are fetched by checksum at build time, never committed
+*.gguf
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.venv/

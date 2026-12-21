@@ -1,0 +1,12 @@
+#!/bin/sh
+# Run the SystemRevive console on tty1 instead of a login prompt.
+set -e
+
+systemctl enable revive.service
+
+# tty1 belongs to revive. logind would otherwise spawn autovt@tty1 when the
+# user switches back to it. Other VTs keep their (live-config) autologin.
+systemctl mask getty@tty1.service autovt@tty1.service
+
+# Status data and reports land here until REVIVE-DATA exists (Phase 1).
+mkdir -p /var/lib/revive

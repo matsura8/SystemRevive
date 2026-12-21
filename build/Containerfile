@@ -1,0 +1,20 @@
+# Build environment for the SystemRevive ISO.
+# Run privileged: live-build needs chroot, mounts and loop devices.
+ARG DEBIAN_TAG=trixie
+FROM debian:${DEBIAN_TAG}
+
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      live-build debootstrap \
+      xorriso squashfs-tools mtools dosfstools \
+      grub-efi-amd64-bin grub-pc-bin isolinux syslinux-common syslinux-utils \
+      ca-certificates rsync cpio zstd python3 make \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY build-iso.sh /usr/local/bin/build-iso
+RUN chmod +x /usr/local/bin/build-iso
+
+WORKDIR /build
+ENTRYPOINT ["/usr/local/bin/build-iso"]

@@ -1,0 +1,55 @@
+# Repair and diagnostic tools (PLAN.md §10). Only Debian packages here;
+# tools Debian lacks (ms-sys, python minidump) are added in later phases.
+
+# Partitioning and boot
+gdisk
+fdisk
+parted
+testdisk
+os-prober
+
+# File systems
+e2fsprogs
+xfsprogs
+btrfs-progs
+f2fs-tools
+dosfstools
+exfatprogs
+ntfs-3g
+
+# Block layers and encryption
+cryptsetup
+cryptsetup-bin
+dislocker
+lvm2
+mdadm
+thin-provisioning-tools
+
+# Windows offline analysis
+libhivex-bin
+python3-hivex
+chntpw
+wimtools
+libvshadow-utils
+python3-evtx
+
+# Imaging and recovery
+gddrescue
+partclone
+rsync
+
+# Hardware diagnostics
+smartmontools
+nvme-cli
+memtester
+rasdaemon
+stress-ng
+fio
+lm-sensors
+dmidecode
+lshw
+hwinfo
+pciutils
+usbutils
+edid-decode
+upower

@@ -1,0 +1,32 @@
+# Live system core
+live-boot
+live-config
+live-config-systemd
+systemd-sysv
+kbd
+console-setup
+locales
+bash-completion
+less
+nano
+vim-tiny
+procps
+psmisc
+iproute2
+ca-certificates
+zstd
+jq
+qrencode
+
+# Orchestrator runtime (Python, see revive/)
+python3
+python3-yaml
+python3-jinja2
+python3-pydantic
+
+# Firmware / boot state inspection
+mokutil
+efibootmgr
+efivar
+tpm2-tools
+util-linux-extra

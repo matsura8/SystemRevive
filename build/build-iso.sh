@@ -1,0 +1,64 @@
+#!/bin/bash
+# Runs inside the build container.
+#   /src   : repository (bind mount, may be a Windows drive: never build on it)
+#   /build : Linux-native work area (Docker volume), chroot lives here
+# Usage: build-iso [edition]     edition = standard (default) | lite | libre
+set -euo pipefail
+
+EDITION="${1:-standard}"
+SRC=/src
+WORK=/build/work
+OUT="$SRC/out"
+
+case "$EDITION" in
+  standard|lite|libre) ;;
+  *) echo "unknown edition: $EDITION" >&2; exit 2 ;;
+esac
+
+echo "==> SystemRevive build: edition=$EDITION live-build=$(dpkg-query -W -f='${Version}' live-build)"
+
+# Fresh copy of the live-build config into the work area. The chroot and apt
+# cache under $WORK/cache are kept between runs to speed up rebuilds.
+mkdir -p "$WORK"
+rsync -a --delete \
+  --exclude=/cache --exclude=/chroot --exclude=/binary --exclude=/.build \
+  "$SRC/build/live-build/" "$WORK/"
+
+# Install the revive Python package and its launcher into the image.
+PYDEST="$WORK/config/includes.chroot/usr/lib/python3/dist-packages"
+mkdir -p "$PYDEST"
+rsync -a --delete --exclude=__pycache__ "$SRC/revive/" "$PYDEST/revive/"
+DOCDEST="$WORK/config/includes.chroot/usr/share/doc/systemrevive"
+mkdir -p "$DOCDEST"
+cp "$SRC/PLAN.md" "$SRC/README.md" "$SRC/LICENSE" "$DOCDEST/"
+
+# Edition-specific package lists.
+if [ "$EDITION" = "libre" ]; then
+  rm -f "$WORK/config/package-lists/firmware.list.chroot"
+fi
+echo "$EDITION" > "$WORK/config/includes.chroot/etc/systemrevive-edition"
+
+# Files from a Windows checkout lose their exec bits; restore them.
+chmod +x "$WORK"/auto/* "$WORK"/config/hooks/live/* \
+         "$WORK"/config/includes.chroot/usr/bin/* 2>/dev/null || true
+
+cd "$WORK"
+export SYSTEMREVIVE_EDITION="$EDITION"
+# Always rebuild the chroot so config changes take effect; the downloaded
+# packages in $WORK/cache are reused.
+lb clean >/dev/null 2>&1 || true
+lb config
+lb build 2>&1 | tee build.log
+
+ISO=$(ls -1 "$WORK"/*.iso 2>/dev/null | head -n1 || true)
+if [ -z "$ISO" ]; then
+  echo "!! build produced no ISO; see $WORK/build.log" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT"
+NAME="systemrevive-${EDITION}-$(date -u +%Y%m%d).iso"
+cp "$ISO" "$OUT/$NAME"
+cp build.log "$OUT/${NAME%.iso}.build.log"
+( cd "$OUT" && sha256sum "$NAME" > "$NAME.sha256" )
+echo "==> Built $OUT/$NAME ($(du -h "$OUT/$NAME" | cut -f1))"

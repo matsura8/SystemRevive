@@ -1,0 +1,22 @@
+[Unit]
+Description=SystemRevive recovery console
+Documentation=file:///usr/share/doc/systemrevive/PLAN.md
+After=systemd-user-sessions.service systemd-udev-trigger.service local-fs.target
+
+[Service]
+Type=idle
+ExecStart=/usr/bin/revive-init
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal+console
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+# The console ends in a root shell; restart it if the shell exits.
+Restart=always
+RestartSec=1
+Environment=TERM=linux PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+# Test environment: QEMU + firmware images + pytest.
+# Run with --device /dev/kvm when available (falls back to TCG without it).
+ARG DEBIAN_TAG=trixie
+FROM debian:${DEBIAN_TAG}
+
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      qemu-system-x86 qemu-utils ovmf seabios swtpm swtpm-tools \
+      python3 python3-pytest python3-virt-firmware \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src

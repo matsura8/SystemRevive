@@ -1,0 +1,36 @@
+#!/bin/sh
+# PLAN.md §9: the rescue system must never change a target disk on its own.
+# Stock Debian auto-assembles md RAID, activates LVM and starts monitoring
+# daemons as soon as it sees them. Turn all of that off; revive assembles
+# arrays read-only and on purpose, later.
+set -e
+
+# --- md RAID: no automatic assembly (udev, initramfs, mdmonitor) -------------
+mkdir -p /etc/mdadm
+cat > /etc/mdadm/mdadm.conf <<'EOF'
+# SystemRevive: never auto-assemble arrays found on the target machine.
+AUTO -all
+EOF
+if [ -f /etc/default/mdadm ]; then
+  sed -i -e 's/^INITRDSTART=.*/INITRDSTART='\''none'\''/' \
+         -e 's/^AUTOSTART=.*/AUTOSTART=false/' \
+         -e 's/^START_DAEMON=.*/START_DAEMON=false/' /etc/default/mdadm
+fi
+# Empty files in /etc/udev/rules.d override the packaged rules of the same name.
+mkdir -p /etc/udev/rules.d
+: > /etc/udev/rules.d/64-md-raid-assembly.rules
+: > /etc/udev/rules.d/69-md-clustered-confirm-device.rules
+
+# --- LVM: no event-based or boot-time activation ------------------------------
+: > /etc/udev/rules.d/69-lvm.rules
+: > /etc/udev/rules.d/69-lvm-metad.rules
+
+# --- Daemons that act on disks or arrays ---------------------------------------
+for unit in smartmontools.service smartd.service mdmonitor.service \
+            mdmonitor-oneshot.timer mdcheck_start.timer mdcheck_continue.timer \
+            lvm2-monitor.service lvm2-lvmpolld.socket \
+            e2scrub_all.timer e2scrub_reap.service fstrim.timer; do
+  systemctl mask "$unit" >/dev/null 2>&1 || true
+done
+
+update-initramfs -u -k all

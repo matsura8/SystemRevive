@@ -1,0 +1,17 @@
+# Redistributable firmware (non-free-firmware). Removed in the "libre" edition.
+firmware-linux-free
+firmware-misc-nonfree
+firmware-intel-graphics
+firmware-intel-misc
+firmware-amd-graphics
+firmware-nvidia-graphics
+firmware-iwlwifi
+firmware-realtek
+firmware-atheros
+firmware-mediatek
+firmware-brcm80211
+firmware-bnx2
+firmware-bnx2x
+firmware-qlogic
+intel-microcode
+amd64-microcode

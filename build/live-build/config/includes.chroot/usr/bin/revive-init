@@ -1,0 +1,7 @@
+#!/usr/bin/python3
+# SystemRevive console entry point (started by revive.service on tty1).
+import sys
+
+from revive.cli import main
+
+sys.exit(main(["init"]))

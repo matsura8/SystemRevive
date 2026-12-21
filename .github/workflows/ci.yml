@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test-unit
+
+  iso:
+    runs-on: ubuntu-latest
+    needs: unit
+    strategy:
+      matrix:
+        edition: [standard]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space for the chroot
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Build ISO
+        run: make iso EDITION=${{ matrix.edition }}
+
+      - name: Enable KVM for the boot tests
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+
+      - name: Boot tests (all firmware variants)
+        run: make test-vm
+
+      - name: Upload ISO and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: systemrevive-${{ matrix.edition }}
+          path: |
+            out/*.iso
+            out/*.sha256
+            out/*.build.log
+            tests/vm/runs/**
+          retention-days: 7

@@ -1,0 +1,41 @@
+#!/bin/sh
+# live-build configuration for SystemRevive.
+# Called by `lb config`; extra arguments are passed through.
+set -e
+
+# Kernel command line for every live entry.
+#  - console=ttyS0 first, tty0 last: kernel messages go to both, /dev/console is
+#    the screen, and revive-init mirrors its status line to the serial port
+#    (used by the VM smoke tests and by technicians with a serial cable).
+#  - systemd.gpt_auto=0: never auto-mount partitions found on internal disks.
+APPEND="boot=live components quiet hostname=systemrevive"
+APPEND="$APPEND locales=en_US.UTF-8 keyboard-layouts=us"
+APPEND="$APPEND systemd.gpt_auto=0"
+APPEND="$APPEND console=ttyS0,115200n8 console=tty0"
+
+lb config noauto \
+  --mode debian \
+  --distribution trixie \
+  --architectures amd64 \
+  --linux-flavours amd64 \
+  --archive-areas "main contrib non-free-firmware" \
+  --security true \
+  --updates true \
+  --apt-recommends false \
+  --binary-images iso-hybrid \
+  --bootloaders "syslinux,grub-efi" \
+  --uefi-secure-boot enable \
+  --debian-installer none \
+  --memtest none \
+  --firmware-binary false \
+  --firmware-chroot false \
+  --initsystem systemd \
+  --chroot-squashfs-compression-type zstd \
+  --checksums sha256 \
+  --zsync false \
+  --cache-packages true \
+  --iso-application "SystemRevive" \
+  --iso-publisher "SystemRevive project" \
+  --iso-volume "SYSTEMREVIVE" \
+  --bootappend-live "$APPEND" \
+  "${@}"

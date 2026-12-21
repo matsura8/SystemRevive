@@ -1,0 +1,168 @@
+"""Boot an ISO in QEMU as a USB stick and watch the serial console."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+from firmware import Variant, prepare_vars
+
+MARKER = re.compile(r"REVIVE-STATUS: (boot=ok[^\r\n]*)")
+# Messages firmware or shim print when Secure Boot rejects an image.
+SB_REJECT = re.compile(
+    r"Access Denied|Security Violation|Verification failed|verification failed|"
+    r"bad shim signature|Could not create MokListRT|Failed to load image",
+)
+
+
+def kvm_available() -> bool:
+    return os.access("/dev/kvm", os.R_OK | os.W_OK)
+
+
+@dataclass
+class BootResult:
+    booted: bool
+    fields: Dict[str, str] = field(default_factory=dict)
+    rejected: bool = False
+    seconds: float = 0.0
+    serial_log: str = ""
+    accel: str = ""
+    hypervisor_failure: bool = False
+    kvm_fallback: bool = False
+
+    def tail(self, n: int = 40) -> str:
+        try:
+            with open(self.serial_log, errors="replace") as f:
+                return "".join(f.readlines()[-n:])
+        except OSError:
+            return "(no serial log)"
+
+
+def build_command(variant: Variant, iso: str, vars_file: Optional[str], serial_log: str,
+                  accel: str = "kvm", mem_mib: int = 3072) -> List[str]:
+    machine = "q35,smm=on" if variant.secure_boot else "q35"
+    cmd = [
+        "qemu-system-x86_64",
+        "-machine", machine,
+        "-accel", accel,
+        "-cpu", "host" if accel == "kvm" else "max",
+        "-smp", "2",
+        "-m", str(mem_mib),
+        "-display", "none",
+        "-monitor", "none",
+        "-serial", f"file:{serial_log}",
+        "-nic", "none",
+        "-no-reboot",
+        # The ISO as a USB stick on an xHCI controller, like real use.
+        "-drive", f"if=none,id=stick,format=raw,file={iso},snapshot=on",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=1",
+    ]
+    if variant.firmware == "uefi":
+        if variant.secure_boot:
+            cmd += [
+                "-global", "driver=cfi.pflash01,property=secure,value=on",
+                "-global", "ICH9-LPC.disable_s3=1",
+            ]
+        cmd += [
+            "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={variant.code}",
+            "-drive", f"if=pflash,format=raw,unit=1,file={vars_file}",
+        ]
+    return cmd
+
+
+def parse_marker(line: str) -> Dict[str, str]:
+    out = {}
+    for token in line.split():
+        k, sep, v = token.partition("=")
+        if sep:
+            out[k] = v
+    return out
+
+
+# KVM under nested virtualization (e.g. Docker Desktop on WSL 2 / Hyper-V)
+# often can't emulate System Management Mode, which OVMF's Secure Boot build
+# needs. QEMU then stops with this message and the guest hangs.
+KVM_FAILURE = re.compile(r"KVM: entry failed|KVM internal error")
+
+
+def _read(path: str) -> str:
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _run_once(variant: Variant, iso: str, workdir: str, accel: str, timeout: float,
+              stop_on_reject: bool, reject_grace: float) -> BootResult:
+    serial_log = os.path.join(workdir, "serial.log")
+    stderr_log = os.path.join(workdir, "qemu-stderr.txt")
+    for path in (serial_log, stderr_log):
+        if os.path.exists(path):
+            os.remove(path)
+    vars_file = prepare_vars(variant, workdir)
+    cmd = build_command(variant, iso, vars_file, serial_log, accel=accel)
+    with open(os.path.join(workdir, "qemu-cmd.txt"), "w") as f:
+        f.write(" ".join(cmd) + "\n")
+
+    start = time.monotonic()
+    result = BootResult(booted=False, serial_log=serial_log, accel=accel)
+    with open(stderr_log, "w") as err:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err)
+    rejected_at = None
+    try:
+        while True:
+            elapsed = time.monotonic() - start
+            text = _read(serial_log)
+            m = MARKER.search(text)
+            if m:
+                result.booted = True
+                result.fields = parse_marker(m.group(1))
+                break
+            if SB_REJECT.search(text) and rejected_at is None:
+                rejected_at = elapsed
+                result.rejected = True
+            if stop_on_reject and rejected_at is not None and elapsed - rejected_at > reject_grace:
+                break
+            if accel == "kvm" and KVM_FAILURE.search(_read(stderr_log)):
+                result.hypervisor_failure = True
+                break
+            if proc.poll() is not None or elapsed > timeout:
+                break
+            time.sleep(2)
+    finally:
+        result.seconds = time.monotonic() - start
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    return result
+
+
+def boot(variant: Variant, iso: str, workdir: str, timeout: Optional[float] = None,
+         stop_on_reject: bool = False, reject_grace: float = 45.0) -> BootResult:
+    """Boot until the REVIVE-STATUS marker appears or the timeout passes.
+
+    With stop_on_reject, also stop `reject_grace` seconds after a Secure Boot
+    rejection message (used when the firmware is expected to refuse us).
+    If KVM fails inside the guest (see KVM_FAILURE), the variant is rerun
+    with software emulation (TCG), which is slower but exact.
+    """
+    os.makedirs(workdir, exist_ok=True)
+    forced = os.environ.get("REVIVE_ACCEL")
+    accel = forced or ("kvm" if kvm_available() else "tcg")
+    result = _run_once(variant, iso, workdir, accel,
+                       timeout or (300.0 if accel == "kvm" else 1800.0),
+                       stop_on_reject, reject_grace)
+    if result.hypervisor_failure and not forced:
+        os.replace(os.path.join(workdir, "qemu-stderr.txt"),
+                   os.path.join(workdir, "qemu-stderr.kvm-failure.txt"))
+        result = _run_once(variant, iso, workdir, "tcg", timeout or 1800.0,
+                           stop_on_reject, reject_grace)
+        result.kvm_fallback = True
+    return result

@@ -1,0 +1,40 @@
+label revive-auto
+	menu label SystemRevive: ^Automatic repair
+	menu default
+	linux @LINUX@
+	initrd @INITRD@
+	append @APPEND_LIVE@ revive.mode=auto
+
+label revive-assist
+	menu label SystemRevive: ^Guided (asks before every change)
+	linux @LINUX@
+	initrd @INITRD@
+	append @APPEND_LIVE@ revive.mode=assist
+
+label revive-diagnose
+	menu label SystemRevive: ^Diagnose only (no changes to disks)
+	linux @LINUX@
+	initrd @INITRD@
+	append @APPEND_LIVE@ revive.mode=diagnose
+
+label revive-safe
+	menu label ^Safe graphics (nomodeset), guided
+	linux @LINUX@
+	initrd @INITRD@
+	append @APPEND_LIVE@ revive.mode=assist nomodeset
+
+label revive-toram
+	menu label Copy system to ^RAM (needs 6 GB+), guided
+	linux @LINUX@
+	initrd @INITRD@
+	append @APPEND_LIVE@ revive.mode=assist toram
+
+label revive-shell
+	menu label S^hell only (no SystemRevive console)
+	linux @LINUX@
+	initrd @INITRD@
+	append @APPEND_LIVE@ revive.mode=shell
+
+label localboot
+	menu label ^Boot the first internal disk
+	localboot 0x80

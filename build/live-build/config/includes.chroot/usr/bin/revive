@@ -1,0 +1,7 @@
+#!/usr/bin/python3
+# SystemRevive command-line tool (status, and from Phase 1 on: scan, report, undo).
+import sys
+
+from revive.cli import main
+
+sys.exit(main(sys.argv[1:]))

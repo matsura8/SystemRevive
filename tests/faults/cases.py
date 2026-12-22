@@ -1,0 +1,684 @@
+"""The fault matrix: what is broken, and what the diagnosis must say.
+
+Each case breaks a copy of a healthy disk in one way. `expect` is the cause
+that must come first in the report. `stops` says whether the guest really
+fails to boot (checked in QEMU by test_faults_stop_boot).
+
+    cases.py build DIR [case ...]     write broken images for the QEMU tests
+"""
+import os
+import re
+import struct
+import sys
+import tempfile
+from dataclasses import dataclass, field
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+
+import winfix                                          # noqa: E402
+from disk import Image, loop_nodes, sh                 # noqa: E402
+from regf import build as hive                         # noqa: E402
+
+MISSING = "deadbeef-0000-4000-8000-000000000000"
+
+
+@dataclass
+class Case:
+    id: str
+    base: str                      # uefi | bios | winuefi | winbios
+    expect: str                    # cause id, "" = healthy
+    inject: object
+    stops: bool = False            # Linux guests only
+    also: list = field(default_factory=list)      # other findings that are fine
+    firmware: str = ""
+    live: str = None               # expected on the real ISO, when it can see more than an image shows
+
+
+CASES = []
+
+
+def case(id, base, expect, stops=False, also=()):
+    def add(fn):
+        CASES.append(Case(id, base, expect, fn, stops, list(also), "bios" if "bios" in base else "uefi"))
+        return fn
+    return add
+
+
+def root_part(img):
+    return 2 if len(img.parts()) == 3 else 1          # uefi guest: ESP, root, swap
+
+
+def edit(path, pattern, new, count=0):
+    with open(path) as f:
+        old = f.read()
+    text, n = re.subn(pattern, new, old, count=count, flags=re.M)
+    assert n, f"{pattern} not found in {path}"
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def on_root(fn):
+    def inject(img):
+        with img.mounted(root_part(img)) as d:
+            fn(d)
+    return inject
+
+
+def linux(id, expect, stops=False, bases=("uefi",), also=()):
+    def add(fn):
+        for b in bases:
+            case(f"{id}-{b}" if len(bases) > 1 else id, b, expect, stops, also)(on_root(fn))
+        return fn
+    return add
+
+
+# --- healthy controls: nothing may be reported ----------------------------------
+for _b in ("uefi", "bios", "winuefi", "winbios"):
+    case(f"healthy-{_b}", _b, "")(lambda img: None)
+
+
+def convert(kind):
+    """Move the bios guest's root to another file system."""
+    def inject(img):
+        with img.mounted(1) as d:
+            sh("tar", "-C", d, "-cf", img.path + ".tar", ".")
+        old = sh("blkid", "-p", "-O", img.parts()[1].start, "-s", "UUID", "-o", "value", img.path).strip()
+        with img.dev(1) as dev:
+            sh("wipefs", "-a", dev)
+            sh(f"mkfs.{kind}", "-f", dev)
+        new = sh("blkid", "-p", "-O", img.parts()[1].start, "-s", "UUID", "-o", "value", img.path).strip()
+        with img.mounted(1) as d:
+            sh("tar", "-C", d, "-xf", img.path + ".tar")
+            edit(f"{d}/etc/fstab", rf"UUID={old}(\s+/\s+)ext4\s+\S+", rf"UUID={new}\1{kind} defaults")
+            edit(f"{d}/boot/grub/grub.cfg", old, new)
+        os.unlink(img.path + ".tar")
+        with img.whole() as (disk, parts), tempfile.TemporaryDirectory() as d:
+            sh("mount", parts[1], d)           # GRUB must be able to read the new file system
+            try:
+                sh("grub-install", "--target=i386-pc", f"--boot-directory={d}/boot", disk)
+            finally:
+                sh("umount", d)
+    return inject
+
+
+case("healthy-xfs", "bios", "")(convert("xfs"))
+case("healthy-btrfs", "bios", "")(convert("btrfs"))
+
+
+# --- Linux: configuration and files -----------------------------------------------
+@linux("fstab-missing-device", "linux.fstab.missing_device", True, ("uefi", "bios"))
+def _(d):
+    with open(f"{d}/etc/fstab", "a") as f:
+        f.write(f"UUID={MISSING} /data ext4 defaults 0 2\n")
+
+
+@linux("fstab-nofail-is-fine", "")
+def _(d):
+    with open(f"{d}/etc/fstab", "a") as f:
+        f.write(f"UUID={MISSING} /data ext4 defaults,nofail 0 2\nUUID={MISSING} /usb ext4 noauto 0 0\n")
+
+
+@linux("fstab-missing-swap", "linux.fstab.missing_swap")
+def _(d):
+    edit(f"{d}/etc/fstab", r"^UUID=\S+(\s+\S+\s+swap)", rf"UUID={MISSING}\1")
+
+
+@linux("kernel-missing", "linux.kernel.missing", True, ("uefi", "bios"))
+def _(d):
+    sh("bash", "-c", f"rm {d}/boot/vmlinuz-*")
+
+
+@linux("initramfs-missing", "linux.initramfs.missing", True, ("uefi", "bios"))
+def _(d):
+    sh("bash", "-c", f"rm {d}/boot/initrd.img-*")
+
+
+@linux("initramfs-empty", "linux.initramfs.damaged", True)
+def _(d):
+    sh("bash", "-c", f"truncate -s 0 {d}/boot/initrd.img-*")
+
+
+@linux("initramfs-garbage", "linux.initramfs.damaged", True)
+def _(d):
+    sh("bash", "-c", f"for f in {d}/boot/initrd.img-*; do dd if=/dev/urandom of=$f bs=1M count=8; done")
+
+
+@linux("initramfs-cut-short", "linux.initramfs.damaged", True)
+def _(d):
+    sh("bash", "-c", f"for f in {d}/boot/initrd.img-*; do s=$(stat -c%s $f); truncate -s $((s/3)) $f; done")
+
+
+@linux("modules-missing", "linux.modules.missing", True)
+def _(d):
+    sh("bash", "-c", f"rm -r {d}/usr/lib/modules/*")
+
+
+@linux("grub-cfg-missing", "linux.grub.config_missing", True, ("uefi", "bios"))
+def _(d):
+    os.unlink(f"{d}/boot/grub/grub.cfg")
+
+
+@linux("grub-cfg-empty", "linux.grub.config_missing", True)
+def _(d):
+    sh("truncate", "-s", "0", f"{d}/boot/grub/grub.cfg")
+
+
+@linux("grub-modules-missing", "linux.grub.files_missing", True, ("bios",))
+def _(d):
+    sh("rm", "-r", f"{d}/boot/grub/i386-pc")
+
+
+@linux("grub-wrong-root", "linux.boot.wrong_root", True, ("uefi", "bios"))
+def _(d):
+    edit(f"{d}/boot/grub/grub.cfg", r"root=UUID=\S+", f"root=UUID={MISSING}")
+
+
+@linux("init-missing", "linux.init.missing", True)
+def _(d):
+    for p in ("usr/sbin/init", "usr/lib/systemd/systemd"):
+        if os.path.lexists(f"{d}/{p}"):
+            os.unlink(f"{d}/{p}")
+
+
+@linux("dpkg-interrupted", "linux.packages.unfinished")
+def _(d):
+    edit(f"{d}/var/lib/dpkg/status", r"^(Package: login\n(?:.+\n)*?Status: install ok )installed", r"\1half-configured")
+
+
+@linux("root-full", "fs.full")
+def _(d):
+    import subprocess
+    subprocess.run(["dd", "if=/dev/zero", f"of={d}/var/big", "bs=1M"], capture_output=True)
+
+
+@case("clone-new-uuid", "uefi", "linux.boot.wrong_root", True, also=["linux.fstab.missing_device"])
+def _(img):
+    with img.dev(2) as dev:
+        sh("e2fsck", "-fy", dev)
+        sh("tune2fs", "-U", "11111111-2222-4333-8444-555555555555", dev)
+
+
+# --- boot sector, partition table, EFI ----------------------------------------------
+@case("mbr-code-zeroed", "bios", "disk.mbr.boot_code_missing", True)
+def _(img):
+    img.write(0, b"\0" * 440)
+
+
+@case("mbr-signature-gone", "bios", "disk.mbr.signature_missing", True, also=["fw.mode_mismatch"])
+def _(img):
+    img.write(510, b"\0\0")
+
+
+@case("mbr-sector-zeroed", "bios", "disk.table.missing", True)
+def _(img):
+    img.write(0, b"\0" * 512)
+
+
+@case("grub-core-zeroed", "bios", "disk.grub_core_missing", True)
+def _(img):
+    img.write(512, b"\0" * ((1 << 20) - 512))
+
+
+@case("gpt-primary-zeroed", "uefi", "disk.gpt.primary_damaged")
+def _(img):
+    img.write(512, b"\0" * 512)
+
+
+@case("gpt-entries-garbage", "uefi", "disk.gpt.primary_damaged")
+def _(img):
+    img.write(1024, os.urandom(4096))
+
+
+@case("gpt-backup-zeroed", "uefi", "disk.gpt.backup_damaged")
+def _(img):
+    img.write(-512, b"\0" * 512)
+
+
+@case("gpt-both-zeroed", "uefi", "disk.gpt.destroyed", True)
+def _(img):
+    img.write(512, b"\0" * 33 * 512)
+    img.write(-33 * 512, b"\0" * 33 * 512)
+
+
+@case("esp-boot-sector-zeroed", "uefi", "uefi.esp.damaged", True)
+def _(img):
+    img.write(img.parts()[1].start, b"\0" * 512)
+
+
+@case("esp-wiped", "uefi", "uefi.esp.damaged", True)
+def _(img):
+    img.write(img.parts()[1].start, b"\0" * (8 << 20))
+
+
+@case("esp-empty", "uefi", "linux.bootloader.missing", True)
+def _(img):
+    with img.mounted(1) as d:
+        sh("rm", "-r", f"{d}/EFI")
+
+
+@case("esp-deleted", "uefi", "uefi.esp.missing", True, also=["linux.fstab.missing_device"])
+def _(img):
+    sh("sgdisk", "-d", "1", img.path)
+
+
+# --- file systems ----------------------------------------------------------------------
+@case("ext4-superblock-zeroed", "uefi", "fs.superblock_damaged", True)
+def _(img):
+    img.write(img.parts()[2].start + 1024, b"\0" * 1024)
+
+
+@case("ext4-superblock-zeroed-bios", "bios", "fs.superblock_damaged", True)
+def _(img):
+    img.write(img.parts()[1].start + 1024, b"\0" * 1024)
+
+
+@case("ext4-inode-damage", "uefi", "fs.corrupt", True)
+def _(img):
+    with img.dev(2) as dev:
+        sh("debugfs", "-w", "-R", "clri /etc/hostname", dev)
+        sh("debugfs", "-w", "-R", "clri /var/lib/dpkg", dev)
+
+
+@case("ext4-error-flag", "bios", "fs.corrupt")
+def _(img):
+    with img.dev(1) as dev:
+        sh("debugfs", "-w", "-R", "ssv state 2", dev)
+
+
+@case("ext4-wiped", "uefi", "fs.unrecognized", True, also=["linux.fstab.missing_device"])
+def _(img):
+    p = img.parts()[2]
+    chunk = os.urandom(1 << 20)
+    for off in range(0, p.size - (1 << 20), 1 << 20):
+        img.write(p.start + off, chunk)
+
+
+@case("ext4-unclean-journal", "bios", "")
+def _(img):
+    with img.dev(1) as dev:
+        sh("debugfs", "-w", "-R", "feature needs_recovery", dev)
+
+
+def fake_fs(kind, damage):
+    def inject(img):
+        convert(kind)(img)
+        damage(img, img.parts()[1])
+    return inject
+
+
+case("xfs-superblock-zeroed", "bios", "fs.superblock_damaged", True)(fake_fs("xfs", lambda i, p: i.write(p.start, b"\0" * 512)))
+case("btrfs-superblock-zeroed", "bios", "fs.superblock_damaged", True)(
+    fake_fs("btrfs", lambda i, p: i.write(p.start + 65536, b"\0" * 4096)))
+case("xfs-metadata-damage", "bios", "fs.corrupt", True)(
+    fake_fs("xfs", lambda i, p: i.write(p.start + 512, os.urandom(1024))))
+
+
+# --- Windows (placeholder files, real structures) ------------------------------------------
+def windows(id, expect, bases=("winuefi", "winbios"), part="win", also=()):
+    """part: which partition is mounted for the injector."""
+    def add(fn):
+        for b in bases:
+            num = {("winuefi", "win"): 3, ("winbios", "win"): 2}.get((b, part), 1)
+
+            def inject(img, num=num, b=b):
+                with img.mounted(num) as d:
+                    fn(d, "EFI/Microsoft/Boot" if b == "winuefi" else "Boot")
+            case(f"{id}-{b[3:]}" if len(bases) > 1 else id, b, expect, also=also)(inject)
+        return fn
+    return add
+
+
+@windows("bcd-missing", "win.bcd.missing", part="boot")
+def _(d, boot):
+    os.unlink(f"{d}/{boot}/BCD")
+
+
+@windows("bcd-garbage", "win.bcd.damaged", part="boot")
+def _(d, boot):
+    with open(f"{d}/{boot}/BCD", "r+b") as f:
+        f.write(os.urandom(2048))
+
+
+@windows("bcd-empty", "win.bcd.damaged", ("winuefi",), part="boot")
+def _(d, boot):
+    sh("truncate", "-s", "0", f"{d}/{boot}/BCD")
+
+
+@windows("bcd-no-windows-entry", "win.bcd.damaged", ("winuefi",), part="boot")
+def _(d, boot):
+    hive("/tmp/h", winfix.bcd_tree(b"", "", with_entry=False))
+    sh("cp", "/tmp/h", f"{d}/{boot}/BCD")
+
+
+@windows("bcd-wrong-partition", "win.bcd.wrong_device", part="boot")
+def _(d, boot):
+    wrong = winfix.device(MISSING, winfix.DISK) if "EFI" in boot else winfix.device(start=777 << 20, signature=winfix.SIGNATURE)
+    hive("/tmp/h", winfix.bcd_tree(wrong, "\\Windows\\system32\\winload.efi"))
+    sh("cp", "/tmp/h", f"{d}/{boot}/BCD")
+
+
+@windows("bootmgfw-missing", "win.bootmgr.missing", ("winuefi",), part="boot")
+def _(d, boot):
+    os.unlink(f"{d}/{boot}/bootmgfw.efi")
+
+
+@windows("bootmgr-missing", "win.bootmgr.missing", ("winbios",), part="boot")
+def _(d, boot):
+    os.unlink(f"{d}/bootmgr")
+
+
+@windows("winload-missing", "win.loader.missing")
+def _(d, boot):
+    os.unlink(f"{d}/Windows/System32/winload.efi")
+    os.unlink(f"{d}/Windows/System32/winload.exe")
+
+
+@windows("ntoskrnl-missing", "win.system_files.missing")
+def _(d, boot):
+    os.unlink(f"{d}/Windows/System32/ntoskrnl.exe")
+
+
+@windows("ntdll-empty", "win.system_files.missing", ("winuefi",))
+def _(d, boot):
+    sh("truncate", "-s", "0", f"{d}/Windows/System32/ntdll.dll")
+
+
+@windows("system-hive-missing", "win.registry.damaged", ("winuefi",))
+def _(d, boot):
+    os.unlink(f"{d}/Windows/System32/config/SYSTEM")
+
+
+@windows("system-hive-garbage", "win.registry.damaged")
+def _(d, boot):
+    with open(f"{d}/Windows/System32/config/SYSTEM", "r+b") as f:
+        f.write(os.urandom(4096))
+
+
+@windows("software-hive-zeroed", "win.registry.damaged", ("winuefi",))
+def _(d, boot):
+    p = f"{d}/Windows/System32/config/SOFTWARE"
+    n = os.path.getsize(p)
+    with open(p, "r+b") as f:
+        f.write(b"\0" * n)
+
+
+def _system(d, **changes):
+    hive("/tmp/h", winfix.system_tree(**changes))
+    sh("cp", "/tmp/h", f"{d}/Windows/System32/config/SYSTEM")
+
+
+@windows("ahci-driver-disabled", "win.driver.boot_disabled", ("winuefi",))
+def _(d, boot):
+    _system(d, storahci=4)
+
+
+@windows("disk-driver-disabled", "win.driver.boot_disabled", ("winbios",))
+def _(d, boot):
+    _system(d, disk=4)
+
+
+@windows("volmgr-missing", "win.driver.boot_disabled", ("winuefi",))
+def _(d, boot):
+    _system(d, volmgr=None)
+
+
+@windows("update-pending", "win.update.pending", ("winuefi",))
+def _(d, boot):
+    os.makedirs(f"{d}/Windows/WinSxS")
+    with open(f"{d}/Windows/WinSxS/pending.xml", "w") as f:
+        f.write("<PendingTransaction/>")
+
+
+@windows("bluescreen-7b", "win.bugcheck", ("winuefi",))
+def _(d, boot):
+    os.makedirs(f"{d}/Windows/Minidump")
+    head = bytearray(4096)
+    head[:8] = b"PAGEDU64"
+    struct.pack_into("<I", head, 0x38, 0x7B)
+    with open(f"{d}/Windows/Minidump/122026-1000-01.dmp", "wb") as f:
+        f.write(head)
+
+
+@windows("hibernated-is-a-note", "", ("winuefi",))
+def _(d, boot):
+    with open(f"{d}/hiberfil.sys", "wb") as f:
+        f.write(b"HIBR" + b"\0" * 8188)
+
+
+@windows("windows-drive-full", "fs.full", ("winuefi",))
+def _(d, boot):
+    import subprocess
+    subprocess.run(["dd", "if=/dev/zero", f"of={d}/Users/big", "bs=64K"], capture_output=True)
+
+
+@case("ntfs-boot-sector-zeroed", "winuefi", "fs.superblock_damaged", also=["win.bcd.wrong_device"])
+def _(img):
+    img.write(img.parts()[3].start, b"\0" * 512)
+
+
+@case("ntfs-mft-destroyed", "winuefi", "fs.mount_failed")
+def _(img):
+    start = img.parts()[3].start
+    bs = img.read(start, 512)
+    cluster = struct.unpack_from("<H", bs, 11)[0] * bs[13]
+    for field_at in (48, 56):                     # MFT and its mirror
+        img.write(start + struct.unpack_from("<Q", bs, field_at)[0] * cluster, os.urandom(16384))
+
+
+@case("ntfs-dirty", "winuefi", "fs.ntfs_dirty")
+def _(img):
+    with img.dev(3) as dev:
+        sh("ntfsfix", dev)
+
+
+@case("win-esp-formatted", "winuefi", "win.bcd.missing", also=["win.bootmgr.missing"])
+def _(img):
+    with img.dev(1) as dev:
+        sh("mkfs.fat", "-F", "32", dev)
+
+
+@case("win-esp-destroyed", "winuefi", "uefi.esp.damaged")
+def _(img):
+    img.write(img.parts()[1].start, os.urandom(8 << 20))
+
+
+@case("win-esp-deleted", "winuefi", "uefi.esp.missing")
+def _(img):
+    sh("sgdisk", "-d", "1", img.path)
+
+
+@case("win-gpt-primary-zeroed", "winuefi", "disk.gpt.primary_damaged")
+def _(img):
+    img.write(512, b"\0" * 512 * 33)
+
+
+@case("win-mbr-code-zeroed", "winbios", "disk.mbr.boot_code_missing")
+def _(img):
+    img.write(0, b"\0" * 440)
+
+
+@case("win-mbr-no-active", "winbios", "disk.mbr.no_active")
+def _(img):
+    img.write(446, b"\0")
+
+
+@case("bitlocker-bcd-missing", "winuefi", "win.bcd.missing")
+def _(img):
+    img.write(img.parts()[3].start + 3, b"-FVE-FS-")
+    with img.mounted(1) as d:
+        os.unlink(f"{d}/EFI/Microsoft/Boot/BCD")
+
+
+@case("bitlocker-healthy", "winuefi", "")
+def _(img):
+    img.write(img.parts()[3].start + 3, b"-FVE-FS-")
+
+
+# --- second set: written after the engine, run once before any fix (docs/diagnosis.md) ---------
+def to_lvm(img, extra=None):
+    """The bios guest's root on an LVM volume (not started in QEMU: the guest has no LVM)."""
+    vg = "vg" + str(os.getpid())
+    with img.mounted(1) as d:
+        sh("tar", "-C", d, "-cf", img.path + ".tar", ".")
+    udev = ["--config", "activation{udev_sync=0 udev_rules=0} global{locking_type=1}"]
+    with img.dev(1) as dev:
+        only = ["--devices", dev]
+        sh("wipefs", "-a", dev)
+        sh("lvm", "pvcreate", *only, *udev, "-ff", "-y", dev)
+        sh("lvm", "vgcreate", *only, *udev, vg, dev)
+        sh("lvm", "lvcreate", *only, *udev, "-y", "-Zn", "-Wn", "-l", "100%FREE", "-n", "root", vg)
+        try:
+            node = f"/dev/mapper/{vg}-root"
+            sh("mkfs.ext4", "-q", "-F", node)
+            with tempfile.TemporaryDirectory() as d:
+                sh("mount", node, d)
+                try:
+                    sh("tar", "-C", d, "-xf", img.path + ".tar")
+                    edit(f"{d}/etc/fstab", r"^UUID=\S+(\s+/\s)", rf"{node}\1")
+                    edit(f"{d}/boot/grub/grub.cfg", r"root=UUID=\S+", f"root={node}")
+                    edit(f"{d}/boot/grub/grub.cfg", r"^.*--fs-uuid.*$", "")
+                    if extra:
+                        extra(d)
+                finally:
+                    sh("umount", d)
+        finally:
+            sh("lvm", "vgchange", *only, *udev, "-an", vg)
+            os.unlink(img.path + ".tar")
+
+
+case("lvm-healthy", "bios", "", None)(to_lvm)
+case("lvm-initramfs-missing", "bios", "linux.initramfs.missing", None)(
+    lambda img: to_lvm(img, lambda d: sh("bash", "-c", f"rm {d}/boot/initrd.img-*")))
+
+
+@case("luks-root", "bios", "", None)
+def _(img):
+    img.write(img.parts()[1].start, b"LUKS\xba\xbe\0\2" + b"\0" * 160 + MISSING.encode() + b"\0" * 4000)
+
+
+@linux("fstab-empty", "linux.fstab.missing", None)
+def _(d):
+    sh("truncate", "-s", "0", f"{d}/etc/fstab")
+
+
+@linux("fstab-bad-type", "linux.fstab.invalid", True)
+def _(d):
+    edit(f"{d}/etc/fstab", r"(/boot/efi\s+)vfat", r"\1vfta")
+
+
+@linux("ld-so-missing", "linux.init.missing", True)
+def _(d):
+    sh("bash", "-c", f"rm -f {d}/usr/lib64/ld-linux-x86-64.so.2 {d}/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
+
+
+@linux("kernel-empty", "linux.kernel.damaged", True)
+def _(d):
+    sh("bash", "-c", f"truncate -s 0 {d}/boot/vmlinuz-*")
+
+
+@case("ext4-journal-garbage", "bios", "fs.corrupt", None)
+def _(img):
+    with img.dev(1) as dev:
+        block = int(sh("debugfs", "-R", "bmap <8> 0", dev).split()[-1])
+        size = int(re.search(r"Block size:\s+(\d+)", sh("dumpe2fs", "-h", dev)).group(1))
+    img.write(img.parts()[1].start + block * size, os.urandom(4096))
+
+
+@case("ext4-descriptors-zeroed", "uefi", "fs.corrupt", None)
+def _(img):
+    img.write(img.parts()[2].start + 4096, b"\0" * 4096)
+
+
+@case("esp-fat-garbage", "uefi", "uefi.esp.damaged", None, also=["fs.corrupt", "linux.bootloader.missing"])
+def _(img):
+    img.write(img.parts()[1].start + 32 * 512, os.urandom(1 << 20))
+
+
+@case("esp-grub-stub-missing", "uefi", "linux.grub.config_missing", True)
+def _(img):
+    with img.mounted(1) as d:
+        sh("bash", "-c", f"rm -f {d}/EFI/*/grub.cfg")
+
+
+@case("mbr-root-entry-lost", "bios", "disk.partition.lost", True)
+def _(img):
+    img.write(446, b"\0" * 16)
+
+
+@windows("loader-path-wrong", "win.loader.missing", ("winuefi",), part="boot")
+def _(d, boot):
+    hive("/tmp/h", winfix.bcd_tree(winfix.device(winfix.WIN, winfix.DISK), "\\Windows\\system32\\winloadx.efi"))
+    sh("cp", "/tmp/h", f"{d}/{boot}/BCD")
+
+
+@windows("system-hive-cut-short", "win.registry.damaged", ("winuefi",))
+def _(d, boot):
+    sh("truncate", "-s", "4096", f"{d}/Windows/System32/config/SYSTEM")
+
+
+@windows("bcd-cut-short", "win.bcd.damaged", part="boot")
+def _(d, boot):
+    sh("truncate", "-s", "4200", f"{d}/{boot}/BCD")
+
+
+@windows("bootmgfw-empty", "win.bootmgr.missing", ("winuefi",), part="boot")
+def _(d, boot):
+    sh("truncate", "-s", "0", f"{d}/{boot}/bootmgfw.efi")
+
+
+@case("win-boot-partition-formatted", "winbios", "win.bcd.missing", also=["win.bootmgr.missing"])
+def _(img):
+    with img.dev(1) as dev:
+        sh("mkfs.ntfs", "-Q", "-F", dev)
+
+
+# Both answers are right; the lost partition is the cause, the wrong device its result.
+@case("win-partition-lost", "winuefi", "disk.partition.lost", also=["win.bcd.wrong_device"])
+def _(img):
+    sh("sgdisk", "-d", "3", img.path)
+
+
+@case("win-two-faults", "winuefi", "disk.gpt.primary_damaged", also=["win.bcd.missing"])
+def _(img):
+    with img.mounted(1) as d:
+        os.unlink(f"{d}/EFI/Microsoft/Boot/BCD")
+    img.write(512, b"\0" * 512)
+
+
+SECOND = [c.id for c in CASES[[c.id for c in CASES].index("lvm-healthy"):]]
+
+
+@case("fallback-loader-removed", "uefi", "", True)
+def _(img):
+    # Fine on a PC whose firmware has an entry for it; the test VM has none.
+    with img.mounted(1) as d:
+        sh("rm", "-r", f"{d}/EFI/BOOT")
+
+
+CASES[-1].live = "uefi.no_boot_entry"
+
+
+def base_image(name, fixtures="/fixtures"):
+    path = f"{fixtures}/{name}.raw"
+    if name.startswith("win") and not os.path.exists(path):
+        tmp = f"{path}.{os.getpid()}"
+        (winfix.make_uefi if name == "winuefi" else winfix.make_bios)(tmp)
+        os.replace(tmp, path)
+    return path
+
+
+def make(c, path, fixtures="/fixtures"):
+    sh("cp", "--sparse=always", base_image(c.base, fixtures), path)
+    c.inject(Image(path))
+    return path
+
+
+if __name__ == "__main__":
+    loop_nodes()
+    out, names = sys.argv[2], sys.argv[3:]
+    os.makedirs(out, exist_ok=True)
+    for c in CASES:
+        if c.id in names or (not names and not c.base.startswith("win")):
+            make(c, f"{out}/{c.id}.raw")
+            print(c.id, flush=True)

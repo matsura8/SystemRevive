@@ -100,11 +100,12 @@ foreach ($row in @(
 }
 $scanPlain[' '] = 0x39; $scanPlain["`n"] = 0x1C
 
-function Send-Keys([string]$Name, [string]$Text) {
+function Send-Keys([string]$Name, [string]$Text, [switch]$NoEnter) {
     # Msvm_Keyboard.TypeText garbles input for Linux guests, so send US-layout
     # set 1 scancodes (key down, then key up = code + 0x80).
     $kbd = Get-CimAssociatedInstance (Get-VMObject $Name) -ResultClassName Msvm_Keyboard
-    foreach ($c in ($Text + "`n").ToCharArray()) {
+    if (-not $NoEnter) { $Text += "`n" }
+    foreach ($c in $Text.ToCharArray()) {
         $shift = $scanShift.ContainsKey([string]$c)
         $code = if ($shift) { $scanShift[[string]$c] } else { $scanPlain[[string]$c] }
         if (-not $code) { throw "no scancode for '$c'" }
@@ -178,13 +179,15 @@ try {
             }
             $t = $r.Text.ToString()
             $now = $clock.Elapsed.TotalSeconds
-            if ($r.State -eq 'boot' -and $t -match 'REVIVE-STATUS: boot=ok[^\r\n]*cpu_isa=\w+') {
-                $r.State = 'probe'; $r.BootSec = [int]$now; $r.ProbeAt = $now + 6
+            if ($r.State -eq 'boot' -and $t -match 'REVIVE-DIAG: done[^\r\n]*[\r\n]') {
+                $r.State = 'probe'; $r.BootSec = [int]$now; $r.ProbeAt = $now + 4
             }
             if ($r.State -eq 'probe' -and $t -match '(?s)PROBE-BEGIN.*PROBE-END') { $r.State = 'done' }
             elseif ($r.State -eq 'probe' -and $now -ge $r.ProbeAt -and $r.Tries -lt 3) {
                 Save-Screenshot $r.VM "$($r.Dir)\screen.png"
-                Send-Keys $r.VM $probe
+                Send-Keys $r.VM 's' -NoEnter      # leave the result screen for the shell
+                Start-Sleep -Seconds 2
+                Send-Keys $r.VM ("`n" + $probe)
                 $r.Tries++; $r.ProbeAt = $now + 15
             }
             # A refusal is silent on serial: give it a minute, then judge the screen.
@@ -232,6 +235,8 @@ $report = foreach ($r in $runs) {
     else {
         if ($status -notmatch "firmware=$($r.V.Fw) ") { $r.Problems += 'wrong firmware type reported' }
         if ($status -notmatch "secureboot=$($r.V.Sb) ") { $r.Problems += 'wrong Secure Boot state reported' }
+        if ($t -notmatch 'REVIVE-DIAG: done') { $r.Problems += 'no diagnosis' }
+        if ($r.V.Media -eq 'stick' -and $t -notmatch 'Report saved on this stick') { $r.Problems += 'report not saved on the stick' }
         if (-not $probeText) { $r.Problems += 'no answer from the root shell' }
         else {
             if ($sec.disks -notmatch 'victimswap') { $r.Problems += 'internal disk not visible' }
@@ -249,6 +254,7 @@ $report = foreach ($r in $runs) {
     [pscustomobject]@{
         Variant = $r.V.Name; Result = $(if ($r.Problems) { 'FAIL' } else { 'pass' }); BootSec = $r.BootSec
         Disk = $(if ($Keep) { '-' } elseif ($hashes[$r.V.Name] -eq $want) { 'unchanged' } else { 'CHANGED' })
+        Found = ([regex]::Matches($t, 'REVIVE-FINDING: id=(\S+)') | ForEach-Object { $_.Groups[1].Value }) -join ', '
         Lockdown = $sec.lockdown; Problems = $r.Problems -join ' | '
     }
 }

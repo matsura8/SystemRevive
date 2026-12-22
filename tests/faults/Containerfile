@@ -1,0 +1,15 @@
+# Runs `revive scan` against disk images outside a VM, and builds those images.
+# Built with build/live-build/config/package-lists as context, so the tools are
+# the same Debian packages as on the ISO.
+ARG DEBIAN_TAG=trixie
+FROM debian:${DEBIAN_TAG}
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
+COPY tools.list.chroot /tmp/tools.list
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      $(sed 's/#.*//' /tmp/tools.list) \
+      python3 python3-yaml python3-jinja2 efibootmgr systemd udev \
+      python3-pytest python3-pytest-xdist \
+      mmdebstrap grub-pc-bin grub-efi-amd64-bin grub2-common mtools \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src

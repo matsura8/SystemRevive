@@ -116,7 +116,7 @@ def test_render_mentions_key_facts(uefi_root):
     text = render(sysinfo.collect(str(uefi_root)))
     assert "Secure Boot    : ON" in text
     assert "Automatic repair" in text
-    assert "No disk has been touched" in text
+    assert "never writes" in text
 
 
 def test_mirror_to_serial_writes_only_named_consoles(uefi_root, tmp_path):

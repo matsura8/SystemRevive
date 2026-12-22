@@ -37,6 +37,8 @@ if [ "$EDITION" = "libre" ]; then
   rm -f "$WORK/config/package-lists/firmware.list.chroot"
 fi
 echo "$EDITION" > "$WORK/config/includes.chroot/etc/systemrevive-edition"
+# A PC clock that is earlier than this was reset (empty CMOS battery).
+date +%s > "$WORK/config/includes.chroot/etc/systemrevive-build"
 
 # Files from a Windows checkout lose their exec bits; restore them.
 chmod +x "$WORK"/auto/* "$WORK"/config/hooks/live/* \

@@ -42,7 +42,7 @@ Distribution: a hybrid ISO image (written to USB or burned to DVD) with signed c
 | AI model | 1.5–4B-parameter instruct model, Q4_K_M GGUF, permissive license (shortlist in §7.2) | Fits in about 1–2.5 GB and runs at usable speed on 4–8 GB machines. |
 | AI role | **Advisor, not operator.** Deterministic collectors produce evidence, and the model ranks hypotheses and picks *playbooks by ID*. It never writes shell commands. | Safety, repeatability, and testability. |
 | Orchestrator | Python 3.13 (Debian-packaged), typed, single package `revive` | Mature bindings: hivex, python-evtx, minidump, pyudev, and the llama.cpp server API. |
-| UI | Text UI (Textual) on the console + headless/serial mode + optional LAN web view | Works with KMS failures, over serial, and for remote technicians. |
+| UI | Text UI on the console (Python `curses`; Textual was dropped in Phase 1 to avoid a dependency) + headless/serial mode + optional LAN web view | Works with KMS failures, over serial, and for remote technicians. |
 | Windows-native repair | **Hand off to the target's own WinRE** with an injected one-shot script. Native Linux implementations cover the rest. | Legal (no MS redistribution) and handles BitLocker through TPM unlock in WinRE. |
 | Image | Hybrid ISO. On first boot it adds a `REVIVE-DATA` NTFS partition for logs, backups, and optional extras. | One file to download. NTFS is readable by Windows, by Linux (ntfs-3g), and by Windows Boot Manager (needed for the WinRE hand-off in §8.1), and it holds files over 4 GB (Windows ISOs, disk images). |
 
@@ -130,7 +130,7 @@ Distribution: a hybrid ISO image (written to USB or burned to DVD) with signed c
 
 ### 5.1 Build contents
 
-Minimal Debian live system: no desktop, `systemd`, `udev`, `NetworkManager` (disabled by default), `kmscon` or `fbterm` for a Unicode console, and Textual UI. Target compressed squashfs size: **≤ 1.3 GB** including tools.
+Minimal Debian live system: no desktop, `systemd`, `udev`, `NetworkManager` (disabled by default), `kmscon` or `fbterm` for a Unicode console, and a `curses` UI. Target compressed squashfs size: **≤ 1.3 GB** including tools.
 
 ### 5.2 Kernel drivers (all from Debian's signed module set)
 
@@ -515,6 +515,15 @@ SystemRevive/
 | **6. Post-1.0** | Own shim via shim-review (custom kernel, ZFS, signed Memtest86+), ARM64 (Windows on ARM, ARM Linux), PXE/network boot edition, more languages | — |
 
 Rough effort for 1.0: 2–3 core developers + 1 part-time ML engineer + community testers, about 8 months.
+
+**Phase 1 result (2026-12-21).** The engine diagnoses all 106 matrix disks correctly on disk images, and the same disks
+when the real ISO boots next to them in QEMU, without changing them. That is after tuning. On their first run, before any
+fix, it got 49 of 59 Linux cases (83%) and 45 of 47 Windows cases (96%); see [docs/diagnosis.md](docs/diagnosis.md).
+Open before Phase 1 can be called finished: a real Windows installation (Windows cases are fixtures so far), failing
+hardware, distributions other than Debian, and real PCs.
+
+*Finding:* UEFI firmware based on EDK II repairs a GPT with one good copy by itself at power-on. Phase 2 must read the
+table again right before repairing it.
 
 ---
 

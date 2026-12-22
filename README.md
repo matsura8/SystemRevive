@@ -3,9 +3,12 @@
 An offline, AI-assisted USB recovery disk that diagnoses and repairs Windows and
 Linux boot failures and finds hardware faults. Free and open source (GPL-3.0-or-later).
 
-> **Status: Phase 0 (foundations).** The ISO boots (UEFI with or without Secure
-> Boot, and legacy BIOS) into a status console. Diagnosis and repair arrive in
-> Phase 1 and later. See [PLAN.md](PLAN.md) for the full design and roadmap.
+> **Status: Phase 1 (diagnosis only).** The ISO boots (UEFI with or without Secure
+> Boot, and legacy BIOS), examines the PC without changing its disks, and explains
+> what is wrong. It doesn't repair anything yet and has no AI yet; those are Phases 2
+> to 4. It hasn't been tried on a complete Windows installation or on failing
+> hardware. See [docs/diagnosis.md](docs/diagnosis.md) for how it works and how
+> accurate it is, and [PLAN.md](PLAN.md) for the design and roadmap.
 
 ## Building
 
@@ -36,10 +39,12 @@ that it booted.
 ```powershell
 .\scripts\test.ps1          # VM boot tests
 .\scripts\test.ps1 -Unit    # Python unit tests only
+.\scripts\test.ps1 -Faults  # fault matrix on disk images (no ISO needed)
 ```
 
 ```sh
 make test-unit
+make test-faults
 make test-vm
 ```
 
@@ -97,7 +102,8 @@ firmware setup.
 | `build/` | Build container, `live-build` configuration, boot menus |
 | `revive/` | The Python orchestrator that runs on the rescue system |
 | `tests/unit/` | Unit tests for `revive` |
-| `tests/vm/` | QEMU boot harness and firmware variants |
+| `tests/faults/` | Fault matrix: healthy guests, and the ways they are broken |
+| `tests/vm/` | QEMU boot harness, firmware variants, diagnosis on the real ISO |
 | `scripts/` | Windows wrappers for building and testing |
 | `kb/`, `model/`, `training/` | Knowledge base, model manifest, fine-tuning (from Phase 3) |
 

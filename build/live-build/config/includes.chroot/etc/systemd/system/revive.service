@@ -8,7 +8,8 @@ Type=idle
 ExecStart=/usr/bin/revive-init
 StandardInput=tty
 StandardOutput=tty
-StandardError=journal+console
+# The shell's prompt and line editing use stderr, so it must be the terminal.
+StandardError=tty
 TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes

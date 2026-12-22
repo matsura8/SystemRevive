@@ -42,7 +42,8 @@ class BootResult:
 
 
 def build_command(variant: Variant, iso: str, vars_file: Optional[str], serial_log: str,
-                  accel: str = "kvm", mem_mib: int = 3072) -> List[str]:
+                  accel: str = "kvm", mem_mib: int = 3072,
+                  internal_disk: Optional[str] = None) -> List[str]:
     machine = "q35,smm=on" if variant.secure_boot else "q35"
     cmd = [
         "qemu-system-x86_64",
@@ -61,6 +62,12 @@ def build_command(variant: Variant, iso: str, vars_file: Optional[str], serial_l
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-storage,bus=xhci.0,drive=stick,bootindex=1",
     ]
+    if internal_disk:
+        # SATA, so the guest sees it before the USB stick, as on most real PCs.
+        cmd += [
+            "-drive", f"if=none,id=internal,format=raw,file={internal_disk}",
+            "-device", "ide-hd,drive=internal,bus=ide.0,bootindex=2",
+        ]
     if variant.firmware == "uefi":
         if variant.secure_boot:
             cmd += [
@@ -98,14 +105,16 @@ def _read(path: str) -> str:
 
 
 def _run_once(variant: Variant, iso: str, workdir: str, accel: str, timeout: float,
-              stop_on_reject: bool, reject_grace: float) -> BootResult:
+              stop_on_reject: bool, reject_grace: float,
+              internal_disk: Optional[str] = None) -> BootResult:
     serial_log = os.path.join(workdir, "serial.log")
     stderr_log = os.path.join(workdir, "qemu-stderr.txt")
     for path in (serial_log, stderr_log):
         if os.path.exists(path):
             os.remove(path)
     vars_file = prepare_vars(variant, workdir)
-    cmd = build_command(variant, iso, vars_file, serial_log, accel=accel)
+    cmd = build_command(variant, iso, vars_file, serial_log, accel=accel,
+                        internal_disk=internal_disk)
     with open(os.path.join(workdir, "qemu-cmd.txt"), "w") as f:
         f.write(" ".join(cmd) + "\n")
 
@@ -145,7 +154,8 @@ def _run_once(variant: Variant, iso: str, workdir: str, accel: str, timeout: flo
 
 
 def boot(variant: Variant, iso: str, workdir: str, timeout: Optional[float] = None,
-         stop_on_reject: bool = False, reject_grace: float = 45.0) -> BootResult:
+         stop_on_reject: bool = False, reject_grace: float = 45.0,
+         internal_disk: Optional[str] = None) -> BootResult:
     """Boot until the REVIVE-STATUS marker appears or the timeout passes.
 
     With stop_on_reject, also stop `reject_grace` seconds after a Secure Boot
@@ -158,11 +168,11 @@ def boot(variant: Variant, iso: str, workdir: str, timeout: Optional[float] = No
     accel = forced or ("kvm" if kvm_available() else "tcg")
     result = _run_once(variant, iso, workdir, accel,
                        timeout or (300.0 if accel == "kvm" else 1800.0),
-                       stop_on_reject, reject_grace)
+                       stop_on_reject, reject_grace, internal_disk)
     if result.hypervisor_failure and not forced:
         os.replace(os.path.join(workdir, "qemu-stderr.txt"),
                    os.path.join(workdir, "qemu-stderr.kvm-failure.txt"))
         result = _run_once(variant, iso, workdir, "tcg", timeout or 1800.0,
-                           stop_on_reject, reject_grace)
+                           stop_on_reject, reject_grace, internal_disk)
         result.kvm_fallback = True
     return result

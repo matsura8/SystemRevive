@@ -9,7 +9,8 @@
 param(
     [switch]$Unit,
     [string]$Variant,
-    [string]$Iso
+    [string]$Iso,
+    [int]$Jobs = 3    # VM tests to run side by side (2 CPUs and 3 GB of RAM each)
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -33,5 +34,5 @@ $select = @()
 if ($Variant) { $select = @('-k', $Variant) }
 
 docker run --rm @kvm @envArgs -v "${repo}:/src" -w /src systemrevive-test `
-    python3 -m pytest -v tests/vm @select
+    python3 -m pytest -v -n $Jobs tests/vm @select
 if ($LASTEXITCODE) { throw 'VM boot tests failed (serial logs in tests\vm\runs\)' }

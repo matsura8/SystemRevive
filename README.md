@@ -59,6 +59,22 @@ in `tests/vm/runs/<variant>/`.
 | `uefi-sb-both` | Secure Boot, both CA generations | boots |
 | `uefi-sb-secured-core` | Secure Boot, no 3rd-party CA | refused by firmware |
 
+`test_internal_disk` also boots with a SATA disk that has an unreplayed ext4
+journal and checks that not one byte of it changes.
+
+### Hyper-V (Windows hosts)
+
+```powershell
+.\tests\hyperv\Test-HyperV.ps1    # as administrator, about 16 GB of free RAM
+```
+
+This boots the ISO in seven throwaway Hyper-V VMs (generation 1 and 2, as DVD and
+as USB-style disk, Secure Boot off, on, and Windows-only keys). Each VM also gets
+an internal disk with ext4, NTFS, swap, LVM, RAID and EFI partitions. The script
+checks from inside that none of them is mounted or activated, compares the disk's
+contents afterwards, and removes the VMs. Logs and screenshots are in
+`out/hyperv/<variant>/`.
+
 ## Writing to a USB stick
 
 Write the ISO in raw (DD) mode with Rufus, balenaEtcher, Fedora Media Writer, or:

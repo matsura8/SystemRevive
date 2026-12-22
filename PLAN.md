@@ -357,6 +357,7 @@ The rule engine correlates evidence (for example, NTFS corruption + SMART pendin
 ## 9. Safety model
 
 1. **Read-only by default.** All disks are set to read-only with `blockdev --setro` at discovery. A playbook lifts this per device only for the duration of an approved step.
+   *Phase 0 finding (2026-12-21):* `-o ro` is not enough. Mounting ext4, XFS or btrfs read-only still replays the journal and writes to the disk. Stock live-boot did exactly that while searching for the USB stick, so `9999-systemrevive.sh` replaces its search. Collectors must set the block device read-only *before* mounting, or mount with `noload` / `norecovery` / `rescue=nologreplay`.
 2. **Risk classes and modes:**
 
    | Mode | R0 read | R1 reversible | R2 with backup | R3 destructive |

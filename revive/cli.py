@@ -29,6 +29,16 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return run()
 
 
+def _assistant(model: str = ""):
+    from revive.ai import Assistant
+    from revive.sysinfo import ai_tier, mem_total_mib
+
+    helper = Assistant(ai_tier(mem_total_mib()))
+    if model:
+        helper.model, helper.problem = model, ""
+    return helper
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     import os
 
@@ -40,11 +50,105 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         return 2
     say = (lambda t: None) if args.quiet else (lambda t: print(f"{t} ...", file=sys.stderr, flush=True))
     data = Scan(images=args.image, firmware=args.firmware, progress=say).run().to_dict()
+    if args.ai or args.said:
+        from revive import ai
+        case = ai.from_scan(data, args.said)
+        helper = _assistant(args.model)
+        try:
+            data["ai"] = ai.to_dict(helper.judge(case), case)
+        finally:
+            helper.close()
+        if helper.problem:
+            data["notes"].append(helper.problem)
     if args.save:
         for path in report.save(data, args.save):
             print(f"Saved {path}", file=sys.stderr)
     print(json.dumps(data, indent=1, default=str) if args.json else report.text(data))
     return 0
+
+
+def _root_only(what: str) -> bool:
+    import os
+    if os.geteuid() != 0:
+        print(f"revive {what} needs root.", file=sys.stderr)
+        return False
+    return True
+
+
+def _cmd_repair(args: argparse.Namespace) -> int:
+    import contextlib
+    import os
+
+    from revive import repair, report, stick, undo
+    from revive.scan import Scan
+
+    if not _root_only("repair"):
+        return 2
+    def say(text: str) -> None:
+        print(f"{text} ...", file=sys.stderr, flush=True)
+    scan = Scan(images=args.image, firmware=args.firmware, progress=say).run()
+    trial = repair.try_repairs(scan, max_risk=2 if args.yes and not args.allow_risky else 3, warnings=not args.critical_only,
+                               progress=say)
+    try:
+        after = trial.after or scan
+        if args.trial or not trial.steps:
+            print(report.text({**scan.to_dict(), "repairs": trial.to_dict()}))
+            return 0 if trial.steps else 1
+        print("\n".join(["", "These repairs worked on a trial copy. Nothing has been written yet.", ""] + repair.describe(trial) + [""]))
+        if not args.yes:
+            word = "YES" if trial.risk == 3 else "y"
+            if input(f"Write them to the disk? Type {word} to agree: ").strip() not in ((word,) if word == "YES" else ("y", "Y", "yes")):
+                print("Nothing was written.")
+                return 1
+        with contextlib.ExitStack() as stack:
+            if args.backup:
+                base = args.backup
+            elif args.image:
+                base = os.path.join(os.path.dirname(os.path.abspath(args.image[0])), "revive-undo")
+            else:
+                base = os.path.join(stack.enter_context(stick.opened(open("/proc/cmdline").read())), "undo")
+            say("Saving the old contents and writing the repairs")
+            session = repair.commit(trial, base)
+        data = {**after.to_dict(), "repairs": trial.to_dict()}
+        print(report.text(data))
+        print(f"Backup: {session.folder}")
+        return 0
+    except (stick.NoStick, undo.CannotWrite) as exc:
+        print(f"The repairs weren't written: {exc}." + (
+            " Name a folder on another drive with --backup." if isinstance(exc, stick.NoStick) else ""), file=sys.stderr)
+        return 2
+    finally:
+        trial.close()
+
+
+def _cmd_undo(args: argparse.Namespace) -> int:
+    import contextlib
+    import os
+
+    from revive import stick, undo
+
+    if not _root_only("undo"):
+        return 2
+    try:
+        with contextlib.ExitStack() as stack:
+            base = args.backup or os.path.join(stack.enter_context(stick.opened(open("/proc/cmdline").read())), "undo")
+            found = undo.sessions(base)
+            if args.list or not found:
+                for s in found:
+                    print(f"{os.path.basename(s.folder)}  {s.info['state']:8}  " + "; ".join(x["title"] for x in s.info["steps"]))
+                print("" if found else "No repairs are recorded.")
+                return 0
+            s = next((s for s in found if os.path.basename(s.folder) == args.session), None) if args.session else \
+                next((s for s in found if s.info["state"] in ("done", "writing", "undoing")), None)
+            if not s:
+                print("There is no repair to take back.")
+                return 1
+            s.undo(undo.disk_list(args.image))
+            print("The repair was taken back. The disk is exactly as it was before.")
+            return 0
+    except (stick.NoStick, undo.CannotWrite) as exc:
+        print(f"Not undone: {exc}.", file=sys.stderr)
+        return 2
 
 
 def _cmd_hwtest(args: argparse.Namespace) -> int:
@@ -54,12 +158,35 @@ def _cmd_hwtest(args: argparse.Namespace) -> int:
 
 
 def _cmd_explain(args: argparse.Namespace) -> int:
-    from revive.causes import explain
+    from revive import kb
+    from revive.causes import CAUSES, explain
 
-    hits = explain(" ".join(args.text))
-    if not hits:
+    text = " ".join(args.text)
+    if args.ai:
+        from revive import ai
+        case, helper = ai.make_case(text, [], []), _assistant(args.model)
+        try:
+            answer = helper.judge(case)
+        finally:
+            helper.close()
+        if answer.by == "ai":
+            print("The AI's guess (it can be wrong):\n")
+            for h in answer.hypotheses:
+                c = CAUSES[h["cause_id"]]
+                print(f"{c.title}\n    {h['explanation']}\n    What to do: {c.advice}\n")
+            if not answer.hypotheses:
+                print("This doesn't point to a known fault.")
+            if answer.question:
+                print(f"It would help to know: {answer.question}")
+            return 0 if answer.hypotheses else 1
+        print(f"The AI wasn't used: {answer.why_rules}\n", file=sys.stderr)
+    hits = explain(text)
+    articles = [a for a in kb.search(text, 3) if a.score >= 0.6 and a.title not in {c.title for c, _ in hits}]
+    if not hits and not articles:
         print("No known fault matches that text. Try the error code or the exact wording on the screen.")
         return 1
+    for a in articles[:2]:
+        print(f"{a.title}\n    {a.body}\n")
     for cause, shown in hits:
         print(f"{cause.title}\n    Matches: {shown}\n    {cause.why}\n    What to do: {cause.advice}\n")
     return 0
@@ -81,8 +208,28 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--firmware", choices=("bios", "uefi"), help="how the PC starts (for --image)")
     c.add_argument("--save", metavar="DIR", help="also write report.html and report.json there")
     c.add_argument("--json", action="store_true", help="machine-readable output")
+    c.add_argument("--ai", action="store_true", help="also ask the AI on this stick what the evidence points to")
+    c.add_argument("--said", default="", metavar="TEXT", help="what you saw or did, for the AI")
+    c.add_argument("--model", default="", metavar="FILE", help="use this .gguf model instead (at your own risk)")
     c.add_argument("--quiet", action="store_true", help="don't show progress")
     c.set_defaults(func=_cmd_scan)
+
+    r = sub.add_parser("repair", help="repair what the diagnosis finds; tried on a copy first, and can be undone")
+    r.add_argument("--image", action="append", metavar="FILE", help="repair a disk image instead of this PC's disks")
+    r.add_argument("--firmware", choices=("bios", "uefi"), help="how the PC starts (for --image)")
+    r.add_argument("--trial", action="store_true", help="only try the repairs on a copy and show the result")
+    r.add_argument("--yes", action="store_true", help="write without asking (never the risky ones)")
+    r.add_argument("--allow-risky", action="store_true", help="with --yes: also those that need an explicit OK")
+    r.add_argument("--critical-only", action="store_true", help="leave problems alone that don't stop the PC from starting")
+    r.add_argument("--backup", metavar="DIR", help="where to save the old contents (default: the SystemRevive stick)")
+    r.set_defaults(func=_cmd_repair)
+
+    u = sub.add_parser("undo", help="take the last repair back")
+    u.add_argument("session", nargs="?", help="name from --list (default: the latest)")
+    u.add_argument("--list", action="store_true", help="show recorded repairs")
+    u.add_argument("--backup", metavar="DIR", help="folder with the backups (default: on the stick)")
+    u.add_argument("--image", action="append", metavar="FILE", help="the repaired disk image")
+    u.set_defaults(func=_cmd_undo)
 
     h = sub.add_parser("hwtest", help="test memory and processor under load (disks aren't used)")
     h.add_argument("--minutes", type=int, default=10)
@@ -90,6 +237,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     x = sub.add_parser("explain", help="explain an error message or code from the screen")
     x.add_argument("text", nargs="+")
+    x.add_argument("--ai", action="store_true", help="ask the AI on this stick")
+    x.add_argument("--model", default="", metavar="FILE", help=argparse.SUPPRESS)
     x.set_defaults(func=_cmd_explain)
 
     i = sub.add_parser("init", help="boot console (started by revive.service)")

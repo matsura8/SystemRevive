@@ -24,6 +24,7 @@ def check(scan) -> None:
         for root in candidates:
             system = _detect(v, root)
             if system:
+                system.btrfs_top = v.root.path
                 scan.systems.append(system)
                 _check_system(scan, system)
                 break
@@ -36,7 +37,7 @@ def _detect(v, root) -> Optional[System]:
     info = dict(re.findall(r'^(\w+)="?([^"\n]*)"?$', text, re.M))
     ids = (info.get("ID", "") + " " + info.get("ID_LIKE", "")).split()
     family = next((FAMILIES[i] for i in ids if i in FAMILIES), "")
-    return System("linux", info.get("PRETTY_NAME", "Linux"), v, root, family=family)
+    return System("linux", info.get("PRETTY_NAME", "Linux"), v, root, family=family, facts={"id": info.get("ID", "").lower()})
 
 
 def _fstab(root) -> List[Tuple[int, List[str]]]:
@@ -223,7 +224,7 @@ def _check_boot_files(scan, s, esp, locked) -> None:
                          [("/" + source, f"initrd {path}"), (path, "missing")], 0.95, volume=v)
             else:
                 _check_initrd(scan, s, got[0], got[1])
-    elif kernel and re.search(r"UUID=|/dev/mapper", first["args"]):
+    elif kernel and (re.search(r"UUID=|/dev/mapper", first["args"]) or _needs_image(s, first["kernel"])):
         # root=UUID=... can't work without an initramfs to look the ID up.
         scan.add("linux.initramfs.missing", s.name, "The boot entry has no startup image, but needs one.",
                  [("/" + source, f"linux {first['kernel']} {first['args'].strip()[:120]} (no initrd line)")],
@@ -243,6 +244,13 @@ def _check_boot_files(scan, s, esp, locked) -> None:
         scan.add("linux.modules.missing", s.name, f"/lib/modules/{version.group(1)} is missing or empty.",
                  [("/lib/modules", ", ".join(root.list("lib/modules")) or "empty")], volume=v)
     _check_grub_install(scan, s, esp, grub_dir)
+
+
+def _needs_image(s, kernel: str) -> bool:
+    """Is the driver for / a separate module, so that the kernel can't open it alone?"""
+    version = re.search(r"vmlinuz-(\d\S+)$", kernel)
+    return bool(version and any(n.startswith(s.volume.fs.type) for n in s.root.list(
+        f"lib/modules/{version.group(1)}/kernel/fs/{s.volume.fs.type}")))
 
 
 def _check_kernels(scan, s) -> None:
@@ -284,9 +292,10 @@ def _check_grub_install(scan, s, esp, grub_dir) -> None:
                  [(f"{esp.name}:/EFI", ", ".join(esp.root.list("EFI")) or "empty")], 0.95, volume=esp)
     # Signed GRUB (started by shim) reads its first settings from grub.cfg next to it.
     signed = [d_ for d_ in esp.root.list("EFI") if {"shim", "grub"} <= {f.lower()[:4] for f in esp.root.list(f"EFI/{d_}")}]
-    if signed and grub_dir and not any(esp.root.exists(f"EFI/{d_}/grub.cfg") for d_ in esp.root.list("EFI")):
+    own = [d_ for d_ in signed if d_.lower() == s.facts.get("id")]
+    if signed and grub_dir and not any(esp.root.exists(f"EFI/{d_}/grub.cfg") for d_ in own or esp.root.list("EFI")):
         scan.add("linux.grub.config_missing", s.name, f"grub.cfg is missing on {esp.name}, so GRUB can't find the boot menu.",
-                 [(f"{esp.name}:/EFI/{signed[0]}/grub.cfg", "missing")], 0.95, volume=esp)
+                 [(f"{esp.name}:/EFI/{(own or signed)[0]}/grub.cfg", "missing")], 0.95, volume=esp)
     # GRUB on the EFI partition only knows where the real menu is from this small file.
     for d_ in esp.root.list("EFI"):
         text = esp.root.text(f"EFI/{d_}/grub.cfg") or ""

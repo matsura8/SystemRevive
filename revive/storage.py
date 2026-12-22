@@ -10,7 +10,7 @@ import os
 import re
 import stat
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from revive import fsprobe, ptable
@@ -156,6 +156,7 @@ class Volume:
     root: Optional[Root] = None
     mount_error: str = ""
     aliases: List[str] = field(default_factory=list)   # /dev/mapper names
+    was_open: bool = False           # could be mounted (stays true after unmounting)
 
     @property
     def partuuid(self) -> str:
@@ -177,7 +178,9 @@ class Disk:
     driver: str = ""                 # Linux driver of the controller
     table: ptable.PartTable = field(default_factory=ptable.PartTable)
     volumes: List[Volume] = field(default_factory=list)
-    locked: bool = False
+    locked: bool = False             # the kernel refuses writes to it
+    path: str = ""                   # image file, "" for a real disk
+    serial: str = ""
     smart: Dict[str, object] = field(default_factory=dict)
 
 
@@ -227,8 +230,14 @@ def _controller(name: str) -> Tuple[str, str]:
 
 
 class Storage:
-    def __init__(self, runner: Runner, images: Optional[List[str]] = None):
+    """Finds and opens what is on the disks. With `overlay` it looks at the
+    trial copy of the disks instead; `writable` is for repairs on that copy."""
+
+    def __init__(self, runner: Runner, images: Optional[List[str]] = None, overlay=None, writable: bool = False):
+        assert overlay or not writable
         self.run = runner
+        self.overlay = overlay
+        self.writable = writable
         self.images = images or []
         self.disks: List[Disk] = []
         self.volumes: List[Volume] = []
@@ -243,7 +252,10 @@ class Storage:
     # -- discovery --
 
     def discover(self) -> None:
-        if self.images:
+        if self.overlay:
+            self.disks = [replace(l.disk, dev=l.dev, table=ptable.PartTable(), volumes=[], locked=True)
+                          for l in self.overlay.layers.values()]
+        elif self.images:
             for path in self.images:
                 r = self.run.run("losetup", "-r", "-f", "--show", path)
                 if not r.ok:
@@ -251,7 +263,7 @@ class Storage:
                 dev = r.out.strip()
                 self._loops.append(dev)
                 self.disks.append(Disk(os.path.basename(path), dev, os.path.getsize(path),
-                                       bus="image", locked=True))
+                                       bus="image", locked=True, path=os.path.abspath(path)))
         else:
             self._live_disks()
         for disk in self.disks:
@@ -280,7 +292,9 @@ class Storage:
             bus, driver = _controller(name)
             d = Disk(name, dev, size, int(_sys(f"/sys/block/{name}/queue/logical_block_size") or 512),
                      " ".join((_sys(f"/sys/block/{name}/device/vendor") + " " +
-                               _sys(f"/sys/block/{name}/device/model")).split()), bus, driver)
+                               _sys(f"/sys/block/{name}/device/model")).split()), bus, driver,
+                     serial=_sys(f"/sys/block/{name}/wwid") or _sys(f"/sys/block/{name}/device/wwid")
+                     or _sys(f"/sys/block/{name}/device/serial"))
             self._lock(d)
             self.disks.append(d)
 
@@ -309,17 +323,22 @@ class Storage:
         when the kernel didn't accept the table (or this is an image file)."""
         if p.type in ("0x05", "0x0f", "0x85"):
             return ""
-        for sysdir in glob.glob(f"/sys/block/{d.name}/{d.name}*"):
+        kernel_name = os.path.basename(d.dev)
+        for sysdir in glob.glob(f"/sys/block/{kernel_name}/{kernel_name}*"):
             if _sys(f"{sysdir}/start") == str(p.start // 512) and _sys(f"{sysdir}/size") == str(p.size // 512):
                 return f"/dev/{os.path.basename(sysdir)}"
         size = min(p.size, d.size - p.start)
-        r = self.run.run("losetup", "-r", "-f", "--show", "-o", str(p.start), "--sizelimit", str(size), d.dev)
+        r = self.run.run("losetup", *(() if self.writable else ("-r",)), "-f", "--show", "-o", str(p.start),
+                         "--sizelimit", str(size), d.dev)
         if not r.ok:
             return ""
         self._loops.append(r.out.strip())
+        self.run.own(r.out.strip())
         return r.out.strip()
 
     def _raid(self) -> None:
+        if self.writable:                    # writing would start a rebuild; repairs leave RAID alone
+            return
         sets: Dict[str, List[Volume]] = {}
         for v in self.volumes:
             if v.fs.type == "raid" and v.disk and v.disk.locked:
@@ -346,14 +365,15 @@ class Storage:
         vgs = self.run.run("lvm", "vgs", *only, *listing, "--noheadings", "-o", "vg_name").out.split()
         for vg in vgs:
             self._vgs.append((vg, only, listing))
-            self.run.run("lvm", "vgchange", "-ay", *only, "--config",
-                         f'activation{{read_only_volume_list=["{vg}"]{udev}}}', vg)
+            locked = "" if self.writable else f'read_only_volume_list=["{vg}"]'
+            self.run.run("lvm", "vgchange", "-ay", *only, "--config", f"activation{{{locked}{udev}}}", vg)
         out = self.run.run("lvm", "lvs", *only, *listing, "--noheadings", "--separator", "|",
                            "-o", "vg_name,lv_name,lv_dm_path,lv_attr").out
         for line in out.splitlines():
             vg, lv, path, attr = (line.strip().split("|") + ["", "", ""])[:4]
             if not os.path.exists(path) or attr[:1] not in ("-", "o", "V", "r", "m", "C"):
                 continue
+            self.run.own(path)
             self.volumes.append(Volume(f"{vg}/{lv}", path, self._size(path), fsprobe.probe(path),
                                        pvs[0].disk, aliases=[path, f"/dev/{vg}/{lv}"]))
 
@@ -382,21 +402,28 @@ class Storage:
             r = self.run.run("mount", "-t", v.fs.type, "-o", opts, v.dev, where)
         if r.ok:
             self._mounts.append(where)
+            v.was_open = True
             v.root = Root(where, ignore_case=v.fs.type in ("ntfs", "vfat", "exfat"))
         else:
             v.mount_error = (r.err or r.out or "timed out").strip().splitlines()[0][:200]
 
-    def close(self) -> None:
+    def unmount_all(self) -> None:
         for m in reversed(self._mounts):
             if not self.run.run("umount", m).ok:
                 self.run.run("umount", "-l", m)
+        self._mounts = []
+        for v in self.volumes:
+            v.root = None
+
+    def close(self) -> None:
+        self.unmount_all()
         for vg, only, listing in self._vgs:
             self.run.run("lvm", "vgchange", "-an", *only, *listing, vg)
         for md in self._mds:
             self.run.run("mdadm", "--stop", md)
         for loop in reversed(self._loops):
             self.run.run("losetup", "-d", loop)
-        self._mounts, self._vgs, self._mds, self._loops = [], [], [], []
+        self._vgs, self._mds, self._loops = [], [], []
 
     # -- lookups --
 

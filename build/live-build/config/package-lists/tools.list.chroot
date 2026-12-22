@@ -8,6 +8,11 @@ parted
 testdisk
 os-prober
 
+# Boot loaders to install (the -bin packages do nothing by themselves)
+grub2-common
+grub-pc-bin
+syslinux-common
+
 # File systems
 e2fsprogs
 xfsprogs

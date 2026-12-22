@@ -1,0 +1,92 @@
+{
+ "note": "Models that were benchmarked. 'editions' names the ones that go into the ISO, by memory tier. A model without a url was trained here (training/README.md) and isn't published yet; builds elsewhere use its fallback.",
+ "editions": {
+  "standard": {
+   "standard": "qwen3.5-4b",
+   "lite": "systemrevive-lite-1"
+  },
+  "libre": {
+   "standard": "qwen3.5-4b",
+   "lite": "systemrevive-lite-1"
+  },
+  "lite": {
+   "lite": "systemrevive-lite-1"
+  }
+ },
+ "models": {
+  "qwen3.5-2b": {
+   "file": "Qwen3.5-2B-Q4_K_M.gguf",
+   "url": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1ed/Qwen3.5-2B-Q4_K_M.gguf",
+   "size": 1280835840,
+   "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+   "license": "Apache-2.0",
+   "base": "Qwen/Qwen3.5-2B"
+  },
+  "qwen3.5-4b": {
+   "file": "Qwen3.5-4B-Q4_K_M.gguf",
+   "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0/Qwen3.5-4B-Q4_K_M.gguf",
+   "size": 2740937888,
+   "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+   "license": "Apache-2.0",
+   "base": "Qwen/Qwen3.5-4B"
+  },
+  "qwen3-1.7b": {
+   "file": "Qwen3-1.7B-Q4_K_M.gguf",
+   "url": "https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/d7f544eead69/Qwen3-1.7B-Q4_K_M.gguf",
+   "size": 1107409472,
+   "sha256": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897",
+   "license": "Apache-2.0",
+   "base": "Qwen/Qwen3-1.7B"
+  },
+  "granite-4.2-3b": {
+   "file": "granite-4.2-3b-Q4_K_M.gguf",
+   "url": "https://huggingface.co/ibm-granite/granite-4.2-3b-GGUF/resolve/c40945d71cd9/granite-4.2-3b-Q4_K_M.gguf",
+   "size": 2244011552,
+   "sha256": "e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5",
+   "license": "Apache-2.0",
+   "base": "ibm-granite/granite-4.2-3b"
+  },
+  "granite-4.0-1b": {
+   "file": "granite-4.0-1b-Q4_K_M.gguf",
+   "url": "https://huggingface.co/ibm-granite/granite-4.0-1b-GGUF/resolve/638f3dd95f51/granite-4.0-1b-Q4_K_M.gguf",
+   "size": 1023645440,
+   "sha256": "22ec0f9cc99a90185312de3c882c84e7bd6789bdd050389844380a01a831d7f1",
+   "license": "Apache-2.0",
+   "base": "ibm-granite/granite-4.0-1b"
+  },
+  "ministral-3-3b": {
+   "file": "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+   "url": "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF/resolve/eb599d408350/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+   "size": 2147023008,
+   "sha256": "9ed150d4367e68df0ac8e1540f6ddc65b42d0ee26378329d1ecbca60f93fc5f8",
+   "license": "Apache-2.0",
+   "base": "mistralai/Ministral-3-3B-Instruct-2512"
+  },
+  "phi-4-mini": {
+   "file": "Phi-4-mini-instruct-Q4_K_M.gguf",
+   "url": "https://huggingface.co/unsloth/Phi-4-mini-instruct-GGUF/resolve/78eb92a46fc3/Phi-4-mini-instruct-Q4_K_M.gguf",
+   "size": 2491874272,
+   "sha256": "88c00229914083cd112853aab84ed51b87bdf6b9ce42f532d8c85c7c63b1730a",
+   "license": "MIT",
+   "base": "microsoft/Phi-4-mini-instruct"
+  },
+  "smollm3-3b": {
+   "file": "SmolLM3-Q4_K_M.gguf",
+   "url": "https://huggingface.co/ggml-org/SmolLM3-3B-GGUF/resolve/4965cb60b150/SmolLM3-Q4_K_M.gguf",
+   "size": 1915305312,
+   "sha256": "8334b850b7bd46238c16b0c550df2138f0889bf433809008cc17a8b05761863e",
+   "license": "Apache-2.0",
+   "base": "HuggingFaceTB/SmolLM3-3B"
+  },
+  "systemrevive-lite-1": {
+   "file": "systemrevive-lite-1-Q4_K_M.gguf",
+   "size": 1023651456,
+   "sha256": "bc9c59f9de2f5566f212756a617b39014a7261484626a0d14dc1fa641e64ee98",
+   "license": "Apache-2.0",
+   "base": "ibm-granite/granite-4.0-1b",
+   "base_revision": "6a7381ba1f54d684ff508d991aeb7dc580157103",
+   "changes": "Changed by the SystemRevive project: fine-tuned (LoRA, merged) on 2400 examples from training/generate.py --count 4000 --seed 11, one epoch",
+   "fallback": "granite-4.0-1b"
+  }
+ }
+}

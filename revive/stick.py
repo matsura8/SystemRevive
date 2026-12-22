@@ -1,4 +1,5 @@
-"""Keeps reports on the SystemRevive stick itself (the REVIVE-DATA partition).
+"""Keeps reports and repair backups on the SystemRevive stick itself (the
+REVIVE-DATA partition).
 
 This is the only module that writes to a disk during diagnosis. It writes
 solely to the stick we were started from, and only if that disk is, byte for
@@ -7,11 +8,12 @@ report stays in memory.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import struct
 import subprocess
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterator, Optional, Tuple
 
 from revive import fsprobe, report
 from revive.storage import LABEL, _sys, boot_disk
@@ -95,8 +97,11 @@ def _partition(name: str, start: int, length: int) -> str:
     return f"/dev/{node}"
 
 
-def save(data: Dict, cmdline: str = "") -> str:
-    """Save the report; returns where it is. Raises NoStick when it can't."""
+@contextlib.contextmanager
+def opened(cmdline: str = "") -> Iterator[str]:
+    """The data partition's folder, for as long as it's needed. It's closed
+    again right after, so the stick can be pulled out at any other time.
+    Raises NoStick when there is none."""
     if "revive.nodata" in cmdline.split():
         raise NoStick("saving to the stick is turned off")
     name = boot_disk()
@@ -122,10 +127,18 @@ def save(data: Dict, cmdline: str = "") -> str:
     os.makedirs(MOUNT, exist_ok=True)
     _run("ntfs-3g", "-o", "rw,nosuid,nodev,noexec", part, MOUNT)
     try:
-        folder = f"reports/{time.strftime('%Y-%m-%d_%H%M%S', time.gmtime(data['started']))}"
-        report.save(data, os.path.join(MOUNT, folder))
-    except OSError as exc:
-        raise NoStick(f"writing failed: {exc}") from exc
+        yield MOUNT
     finally:
-        _run("umount", MOUNT)            # so the stick can be pulled out at any time
+        os.sync()
+        _run("umount", MOUNT)
+
+
+def save(data: Dict, cmdline: str = "") -> str:
+    """Save the report; returns where it is. Raises NoStick when it can't."""
+    folder = f"reports/{time.strftime('%Y-%m-%d_%H%M%S', time.gmtime(data['started']))}"
+    with opened(cmdline) as base:
+        try:
+            report.save(data, os.path.join(base, folder))
+        except OSError as exc:
+            raise NoStick(f"writing failed: {exc}") from exc
     return f"{DATA_LABEL}/{folder}/report.html"

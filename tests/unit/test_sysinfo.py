@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 import struct
 
 import pytest
@@ -116,7 +117,8 @@ def test_render_mentions_key_facts(uefi_root):
     text = render(sysinfo.collect(str(uefi_root)))
     assert "Secure Boot    : ON" in text
     assert "Automatic repair" in text
-    assert "never writes" in text
+    assert "tried on a copy first" in text
+    assert "Nothing will be written" in render(replace(sysinfo.collect(str(uefi_root)), mode="diagnose"))
 
 
 def test_mirror_to_serial_writes_only_named_consoles(uefi_root, tmp_path):

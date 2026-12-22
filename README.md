@@ -3,12 +3,15 @@
 An offline, AI-assisted USB recovery disk that diagnoses and repairs Windows and
 Linux boot failures and finds hardware faults. Free and open source (GPL-3.0-or-later).
 
-> **Status: Phase 1 (diagnosis only).** The ISO boots (UEFI with or without Secure
-> Boot, and legacy BIOS), examines the PC without changing its disks, and explains
-> what is wrong. It doesn't repair anything yet and has no AI yet; those are Phases 2
-> to 4. It hasn't been tried on a complete Windows installation or on failing
-> hardware. See [docs/diagnosis.md](docs/diagnosis.md) for how it works and how
-> accurate it is, and [PLAN.md](PLAN.md) for the design and roadmap.
+> **Status: Phase 3 (AI).** The ISO boots (UEFI with or without Secure Boot, and
+> legacy BIOS), explains what is wrong and repairs most Linux boot faults, damaged
+> partition tables and file systems. It tries repairs on a copy first and can undo them.
+> **Most Windows boot faults are only diagnosed so far**; repairing them is Phase 4. A
+> small AI on the stick, offline, weighs unclear cases and what you type; it never decides
+> about a repair. SystemRevive hasn't been tried on a complete Windows installation, on
+> failing hardware or on a real PC, so make a backup of anything you can't lose.
+> See [docs/diagnosis.md](docs/diagnosis.md), [docs/repair.md](docs/repair.md),
+> [docs/ai.md](docs/ai.md) and [PLAN.md](PLAN.md).
 
 ## Building
 
@@ -40,12 +43,15 @@ that it booted.
 .\scripts\test.ps1          # VM boot tests
 .\scripts\test.ps1 -Unit    # Python unit tests only
 .\scripts\test.ps1 -Faults  # fault matrix on disk images (no ISO needed)
+.\scripts\test.ps1 -Repairs # repair those disks and start the guests again
 ```
 
 ```sh
 make test-unit
 make test-faults
+make test-repairs
 make test-vm
+make test-ai      # the AI against the rules, on cases it was never tuned on
 ```
 
 KVM is used when `/dev/kvm` is available to Docker; otherwise QEMU falls back to
@@ -82,6 +88,7 @@ contents afterwards, and removes the VMs. Logs and screenshots are in
 
 ## Writing to a USB stick
 
+The Standard ISO with both AI models is about 4.7 GB and needs a stick of 8 GB or more.
 Write the ISO in raw (DD) mode with Rufus, balenaEtcher, Fedora Media Writer, or:
 
 ```sh
@@ -103,9 +110,12 @@ firmware setup.
 | `revive/` | The Python orchestrator that runs on the rescue system |
 | `tests/unit/` | Unit tests for `revive` |
 | `tests/faults/` | Fault matrix: healthy guests, and the ways they are broken |
-| `tests/vm/` | QEMU boot harness, firmware variants, diagnosis on the real ISO |
+| `tests/vm/` | QEMU boot harness, firmware variants, diagnosis and repair on the real ISO |
 | `scripts/` | Windows wrappers for building and testing |
-| `kb/`, `model/`, `training/` | Knowledge base, model manifest, fine-tuning (from Phase 3) |
+| `tests/ai/` | Cases the AI is scored on |
+| `kb/` | Knowledge base: more than 200 articles on codes and messages |
+| `model/` | Which AI models are used, with checksums, and how they are scored |
+| `training/` | Training examples and script for fine-tuning |
 
 ## License
 

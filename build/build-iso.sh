@@ -28,6 +28,23 @@ rsync -a --delete \
 PYDEST="$WORK/config/includes.chroot/usr/lib/python3/dist-packages"
 mkdir -p "$PYDEST"
 rsync -a --delete --exclude=__pycache__ "$SRC/revive/" "$PYDEST/revive/"
+SHARE="$WORK/config/includes.chroot/usr/share/systemrevive"
+mkdir -p "$SHARE"
+rsync -a --delete "$SRC/kb/" "$SHARE/kb/"
+
+# The AI: its program inside the system, the models as plain files on the stick, where
+# only the parts in use are read into memory. /llama and /models are optional mounts.
+LLAMADEST="$WORK/config/includes.chroot/usr/lib/systemrevive/llama"
+MODELDEST="$WORK/config/includes.binary/models"
+mkdir -p "$LLAMADEST" "$MODELDEST"
+if [ -x /llama/llama-server ]; then
+  rsync -a --delete --exclude=llama-bench --exclude=llama-quantize --exclude='libllama-bench*' --exclude='libllama-quantize*' \
+    /llama/ "$LLAMADEST/"
+  python3 -I "$SRC/model/fetch.py" --place "$EDITION" /models "$MODELDEST"
+else
+  echo "==> No AI: building a rules-only ISO"
+  rm -rf "${LLAMADEST:?}"/* "${MODELDEST:?}"/*
+fi
 DOCDEST="$WORK/config/includes.chroot/usr/share/doc/systemrevive"
 mkdir -p "$DOCDEST"
 cp "$SRC/PLAN.md" "$SRC/README.md" "$SRC/LICENSE" "$DOCDEST/"

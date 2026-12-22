@@ -1,11 +1,13 @@
-"""Runs external tools during diagnosis.
+"""Runs external tools during diagnosis and repair.
 
 Diagnosis must not change target disks (PLAN.md §9), so only the programs
-listed here can be started, and every call is recorded for the report.
+listed here can be started, and every call is recorded for the report. Repairs
+may use tools that write, but only on devices of the trial copy (overlay.py).
 """
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -76,8 +78,14 @@ class Runner:
     def __init__(self) -> None:
         self.log: List[Dict[str, object]] = []
 
-    def run(self, *argv: str, timeout: float = 60) -> Result:
+    def check(self, argv: Sequence[str]) -> None:
         check_allowed(argv)
+
+    def own(self, dev: str) -> None:
+        """Called when a step made a new device from one it already had."""
+
+    def run(self, *argv: str, timeout: float = 60) -> Result:
+        self.check(argv)
         start = time.monotonic()
         env = dict(os.environ, LC_ALL="C", LANG="C")
         try:
@@ -93,6 +101,32 @@ class Runner:
         self.log.append({"argv": r.argv, "rc": r.rc, "seconds": round(r.seconds, 2),
                          "timed_out": r.timed_out, "stderr": r.err[-400:]})
         return r
+
+
+# Programs a repair may start. They can write, so check() looks at the devices.
+REPAIR = {"blkid", "btrfs", "e2fsck", "fsck.fat", "grub-install", "losetup", "lvm", "mkfs.fat", "mount", "ntfs-3g",
+          "ntfsfix", "tune2fs", "umount", "unshare", "xfs_repair"}
+
+
+class RepairRunner(Runner):
+    """Tools for repairs. No argument may name a device outside the trial copy;
+    the real disks are locked in the kernel as well."""
+
+    def __init__(self, devices: Sequence[str]) -> None:
+        super().__init__()
+        self.devices = {os.path.realpath(d) for d in devices}
+
+    def own(self, dev: str) -> None:
+        self.devices.add(os.path.realpath(dev))
+
+    def check(self, argv: Sequence[str]) -> None:
+        prog = os.path.basename(argv[0])
+        if prog not in REPAIR:
+            raise NotAllowed(f"{prog} is not on the repair allow-list")
+        for arg in argv[1:]:
+            for dev in re.findall(r"(?:^|(?<=[=,]))/dev/[^,]*", arg):
+                if os.path.realpath(dev) not in self.devices:
+                    raise NotAllowed(f"{prog}: {dev} is not part of the trial copy")
 
 
 def missing_tool(name: str) -> Optional[str]:

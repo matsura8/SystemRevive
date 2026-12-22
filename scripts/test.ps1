@@ -5,11 +5,13 @@
   .\scripts\test.ps1                 # unit tests + VM boot tests on the newest ISO
   .\scripts\test.ps1 -Unit           # unit tests only
   .\scripts\test.ps1 -Faults         # unit tests + fault matrix, no ISO needed
+  .\scripts\test.ps1 -Repairs        # unit tests + repair every broken disk and start it again
   .\scripts\test.ps1 -Variant uefi-sb-2023
 #>
 param(
     [switch]$Unit,
     [switch]$Faults,  # fault matrix only (builds the guests on first use)
+    [switch]$Repairs, # repair matrix, about 6 minutes (builds the guests on first use)
     [string]$Variant,
     [string]$Iso,
     [int]$Jobs = 3    # VM tests to run side by side (2 CPUs and 3 GB of RAM each)
@@ -24,7 +26,7 @@ docker run --rm -v "${repo}:/src" -w /src systemrevive-test python3 -m pytest -q
 if ($LASTEXITCODE) { throw 'unit tests failed' }
 if ($Unit) { return }
 
-if ($Faults) {
+if ($Faults -or $Repairs) {
     docker build -t systemrevive-dev -f "$repo\tests\faults\Containerfile" "$repo\build\live-build\config\package-lists"
     if ($LASTEXITCODE) { throw 'building the fault-test container failed' }
     $dev = @('run', '--rm', '--privileged', '-v', "${repo}:/src", '-v', 'systemrevive-fixtures:/fixtures', '-w', '/src', 'systemrevive-dev')
@@ -33,8 +35,19 @@ if ($Faults) {
         docker @dev bash tests/faults/make-guests.sh
         if ($LASTEXITCODE) { throw 'building the guests failed' }
     }
-    docker @dev bash scripts/faults.sh
-    if ($LASTEXITCODE) { throw 'fault matrix failed' }
+    if ($Faults) {
+        docker @dev bash scripts/faults.sh
+        if ($LASTEXITCODE) { throw 'fault matrix failed' }
+    }
+    if ($Repairs) {
+        docker @dev bash scripts/repairs.sh
+        if ($LASTEXITCODE) { throw 'repair matrix failed' }
+        docker @dev env TESTS=tests/faults/test_repair_safety.py bash scripts/repairs.sh
+        if ($LASTEXITCODE) { throw 'repair safety tests failed' }
+        docker run --rm --device /dev/kvm -v "${repo}:/src" -v systemrevive-fixtures:/fixtures -w /src systemrevive-test `
+            python3 -m pytest -q -n $Jobs tests/faults/test_repaired_boots.py
+        if ($LASTEXITCODE) { throw 'a repaired guest did not start' }
+    }
     return
 }
 

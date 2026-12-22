@@ -30,3 +30,7 @@ efibootmgr
 efivar
 tpm2-tools
 util-linux-extra
+
+# The AI runs with these (llama.cpp)
+libgomp1
+libstdc++6

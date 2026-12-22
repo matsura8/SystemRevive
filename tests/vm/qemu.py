@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import socket
 import subprocess
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from firmware import Variant, prepare_vars
 
@@ -45,7 +47,7 @@ class BootResult:
 def build_command(variant: Variant, iso: str, vars_file: Optional[str], serial_log: str,
                   accel: str = "kvm", mem_mib: int = 3072,
                   internal_disk: Optional[str] = None,
-                  keep_stick: bool = False) -> List[str]:
+                  keep_stick: bool = False, monitor: str = "none") -> List[str]:
     machine = "q35,smm=on" if variant.secure_boot else "q35"
     cmd = [
         "qemu-system-x86_64",
@@ -55,7 +57,7 @@ def build_command(variant: Variant, iso: str, vars_file: Optional[str], serial_l
         "-smp", "2",
         "-m", str(mem_mib),
         "-display", "none",
-        "-monitor", "none",
+        "-monitor", monitor,
         "-serial", f"file:{serial_log}",
         "-nic", "none",
         "-no-reboot",
@@ -98,6 +100,45 @@ def parse_marker(line: str) -> Dict[str, str]:
 KVM_FAILURE = re.compile(r"KVM: entry failed|KVM internal error")
 
 
+# In `keys`: choose this entry of the boot menu, by its hotkey.
+MENU = "menu"
+Keys = Sequence[Tuple[str, float, str]]      # (pattern to wait for, seconds after it, key)
+
+
+class _Keyboard:
+    """Presses keys when the serial console shows something."""
+
+    def __init__(self, path: str, keys: Keys):
+        self.path, self.todo, self.at = path, list(keys), None
+
+    def _press(self, key: str) -> None:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(2)
+            try:
+                s.connect(self.path)
+                s.recv(4096)
+                s.sendall(f"sendkey {key}\n".encode())
+                s.recv(4096)
+            except OSError:
+                pass                          # not listening yet
+
+    def poll(self, text: str) -> None:
+        if not self.todo:
+            return
+        pattern, delay, key = self.todo[0]
+        if pattern == MENU:                   # the menu itself can't be seen, so try until Linux starts
+            if "Linux version" in text or MARKER.search(text):
+                self.todo.pop(0)
+            else:
+                self._press(key)
+        elif re.search(pattern, text):
+            self.at = self.at or time.monotonic()
+            if time.monotonic() - self.at >= delay:
+                self._press(key)
+                self.todo.pop(0)
+                self.at = None
+
+
 def _read(path: str) -> str:
     try:
         with open(path, errors="replace") as f:
@@ -109,15 +150,23 @@ def _read(path: str) -> str:
 def _run_once(variant: Variant, iso: str, workdir: str, accel: str, timeout: float,
               stop_on_reject: bool, reject_grace: float,
               internal_disk: Optional[str] = None, until: Optional[str] = None,
-              keep_stick: bool = False) -> BootResult:
+              keep_stick: bool = False, keys: Keys = (), vars_from: Optional[str] = None,
+              mem_mib: int = 3072) -> BootResult:
     serial_log = os.path.join(workdir, "serial.log")
     stderr_log = os.path.join(workdir, "qemu-stderr.txt")
     for path in (serial_log, stderr_log):
         if os.path.exists(path):
             os.remove(path)
     vars_file = prepare_vars(variant, workdir)
-    cmd = build_command(variant, iso, vars_file, serial_log, accel=accel,
-                        internal_disk=internal_disk, keep_stick=keep_stick)
+    if vars_from:
+        shutil.copy(os.path.join(vars_from, os.path.basename(vars_file)), vars_file)
+    mon = f"/tmp/mon-{os.getpid()}-{os.path.basename(workdir)[:40]}"
+    if os.path.exists(mon):
+        os.remove(mon)
+    cmd = build_command(variant, iso, vars_file, serial_log, accel=accel, mem_mib=mem_mib,
+                        internal_disk=internal_disk, keep_stick=keep_stick,
+                        monitor=f"unix:{mon},server=on,wait=off" if keys else "none")
+    keyboard = _Keyboard(mon, keys)
     with open(os.path.join(workdir, "qemu-cmd.txt"), "w") as f:
         f.write(" ".join(cmd) + "\n")
 
@@ -130,6 +179,7 @@ def _run_once(variant: Variant, iso: str, workdir: str, accel: str, timeout: flo
         while True:
             elapsed = time.monotonic() - start
             text = _read(serial_log)
+            keyboard.poll(text)
             m = MARKER.search(text)
             if m:
                 result.booted = True
@@ -147,7 +197,7 @@ def _run_once(variant: Variant, iso: str, workdir: str, accel: str, timeout: flo
                 break
             if proc.poll() is not None or elapsed > timeout:
                 break
-            time.sleep(2)
+            time.sleep(1 if keyboard.todo else 2)
     finally:
         result.seconds = time.monotonic() - start
         proc.terminate()
@@ -161,10 +211,13 @@ def _run_once(variant: Variant, iso: str, workdir: str, accel: str, timeout: flo
 def boot(variant: Variant, iso: str, workdir: str, timeout: Optional[float] = None,
          stop_on_reject: bool = False, reject_grace: float = 45.0,
          internal_disk: Optional[str] = None, until: Optional[str] = None,
-         keep_stick: bool = False) -> BootResult:
+         keep_stick: bool = False, keys: Keys = (), vars_from: Optional[str] = None,
+              mem_mib: int = 3072) -> BootResult:
     """Boot until the REVIVE-STATUS marker appears or the timeout passes.
 
     With `until` (a pattern), keep running until the serial console shows it.
+    mem_mib: the PC's memory, which decides which AI model is used.
+    vars_from: another run's folder, to start with the firmware settings it left.
     keep_stick lets the guest change the image file it boots from.
 
     With stop_on_reject, also stop `reject_grace` seconds after a Secure Boot
@@ -177,11 +230,11 @@ def boot(variant: Variant, iso: str, workdir: str, timeout: Optional[float] = No
     accel = forced or ("kvm" if kvm_available() else "tcg")
     result = _run_once(variant, iso, workdir, accel,
                        timeout or (300.0 if accel == "kvm" else 1800.0),
-                       stop_on_reject, reject_grace, internal_disk, until, keep_stick)
+                       stop_on_reject, reject_grace, internal_disk, until, keep_stick, keys, vars_from, mem_mib)
     if result.hypervisor_failure and not forced:
         os.replace(os.path.join(workdir, "qemu-stderr.txt"),
                    os.path.join(workdir, "qemu-stderr.kvm-failure.txt"))
         result = _run_once(variant, iso, workdir, "tcg", timeout or 1800.0,
-                           stop_on_reject, reject_grace, internal_disk, until, keep_stick)
+                           stop_on_reject, reject_grace, internal_disk, until, keep_stick, keys, vars_from, mem_mib)
         result.kvm_fallback = True
     return result

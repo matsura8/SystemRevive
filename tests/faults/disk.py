@@ -47,7 +47,7 @@ class Image:
         try:
             yield dev
         finally:
-            sh("sync")
+            sh("blockdev", "--flushbufs", dev)
             sh("losetup", "-d", dev)
 
     @contextlib.contextmanager
@@ -65,9 +65,10 @@ class Image:
                 os.mknod(made[num], 0o600 | 0o060000, os.makedev(major, minor))
             yield dev, made
         finally:
+            for node in [*made.values(), dev]:
+                sh("blockdev", "--flushbufs", node)
             for node in made.values():
                 os.unlink(node)
-            sh("sync")
             sh("losetup", "-d", dev)
 
     @contextlib.contextmanager

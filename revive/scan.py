@@ -28,6 +28,7 @@ class System:
     needs_uefi: Optional[bool] = None
     family: str = ""                 # debian, rhel, arch, suse
     facts: Dict[str, object] = field(default_factory=dict)
+    btrfs_top: str = ""              # where the whole btrfs volume is mounted, not just / of the system
 
     @property
     def disk(self) -> Optional[Disk]:
@@ -62,13 +63,13 @@ class Finding:
 
 class Scan:
     def __init__(self, images: Optional[List[str]] = None, firmware: Optional[str] = None,
-                 progress: Optional[Callable[[str], None]] = None):
+                 progress: Optional[Callable[[str], None]] = None, overlay=None):
         self.images = images or []
         self.live = not self.images
         # For image files we can't know how the PC starts unless told.
         self.firmware = firmware or (sysinfo.firmware_type() if self.live else None)
         self.runner = Runner()
-        self.storage = Storage(self.runner, self.images)
+        self.storage = Storage(self.runner, self.images, overlay)
         self.systems: List[System] = []
         self.findings: List[Finding] = []
         self.notes: List[str] = []
@@ -95,6 +96,11 @@ class Scan:
     def has(self, *causes: str, volume: Optional[Volume] = None) -> bool:
         return any(f.id in causes and (volume is None or f.volume == volume.name) for f in self.findings)
 
+    def again(self, overlay=None) -> "Scan":
+        """The same diagnosis on the trial copy of the disks (repair.py)."""
+        other = Scan(self.images, self.firmware, self.progress if not overlay else None, overlay)
+        return other.run()
+
     def run(self) -> "Scan":
         from revive.checks import boot, filesystems, hardware, linux, windows
         steps = [
@@ -110,6 +116,8 @@ class Scan:
             ("Checking how the PC starts", boot.check_boot),
             ("Checking for read errors", hardware.check_kernel_log),
         ]
+        if self.storage.overlay:             # the copy has no hardware of its own
+            steps = [s for s in steps if s[1] not in (hardware.check, hardware.check_disks, hardware.check_kernel_log)]
         try:
             for text, step in steps:
                 self.progress(text)

@@ -83,8 +83,8 @@ sha256sum < "$W/final.raw" | cut -d' ' -f1 > "$OUT/victim.sha256"
 
 rm -f "$OUT/victim.vhdx" "$OUT/stick.vhdx"
 qemu-img convert -f raw -O vhdx -o subformat=dynamic "$W/final.raw" "$W/victim.vhdx"
-# A 2 GB stick, so there is room for the REVIVE-DATA partition.
-cp "$ISO" "$W/stick.raw"; truncate -s 2G "$W/stick.raw"
+# 1 GB more than the image, so there is room for the REVIVE-DATA partition.
+cp "$ISO" "$W/stick.raw"; truncate -s +1G "$W/stick.raw"
 qemu-img convert -f raw -O vhdx -o subformat=dynamic "$W/stick.raw" "$W/stick.vhdx"; rm "$W/stick.raw"
 cp --sparse=never "$W/victim.vhdx" "$W/stick.vhdx" "$OUT/"
 echo "raid=$RAID sha256=$(cat "$OUT/victim.sha256")"

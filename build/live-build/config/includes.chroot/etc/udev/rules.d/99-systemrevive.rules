@@ -1,0 +1,3 @@
+# Repairs are tried on loop devices. Don't let udev read their partition tables
+# again whenever something was written: the partitions vanish for a moment.
+SUBSYSTEM=="block", KERNEL=="loop*", OPTIONS+="nowatch"

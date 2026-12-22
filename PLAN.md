@@ -168,9 +168,9 @@ Python 3 + `hivex`, `python3-evtx`, `python3-minidump` (vendored if not in Debia
 | Kernel + initrd (x86-64 + ia32 boot files) | 120 MB |
 | squashfs (OS, tools, Python, llama.cpp builds) | 1.1–1.3 GB |
 | Knowledge base + playbooks + embeddings | 50–150 MB |
-| Model, **Lite** edition (≈1.5–1.7B Q4_K_M) | ≈ 1.1 GB |
-| Model, **Standard** edition (≈3.8–4B Q4_K_M) | ≈ 2.4 GB |
-| **ISO total** | **Lite ≈ 2.6 GB / Standard ≈ 3.9 GB** |
+| Model for 2–6 GB of memory (**Lite** edition: only this one), 1B Q4_K_M | 1.0 GB |
+| Second model of the **Standard** edition for ≥ 6 GB, 4B Q4_K_M | 2.7 GB |
+| **ISO total** | **Lite ≈ 1.9 GB / Standard ≈ 4.7 GB** |
 | REVIVE-DATA (rest of stick) | ≥ 2 GB recommended |
 
 Minimum stick size: **8 GB** (16 GB recommended so there's room to back up partitions and copy a Windows ISO).
@@ -181,7 +181,7 @@ Minimum stick size: **8 GB** (16 GB recommended so there's room to back up parti
 |---|---|
 | < 2 GB | No AI. Rules only. Report says so. |
 | 2–6 GB | Lite model, context 4k, mmap from USB (no `toram`) |
-| ≥ 6 GB | Standard model, context 8k |
+| ≥ 6 GB | Standard model, context 4k (prompts stay under 2k) |
 | ≥ 12 GB | Option to copy the whole system to RAM (`toram`) so the stick can be pulled out and used for imaging |
 
 ---
@@ -209,6 +209,9 @@ Shortlist to benchmark (all permissively licensed as of writing; **re-verify the
 | IBM Granite (latest small instruct) | 1–3B | Apache-2.0 | Both |
 
 Avoid models with custom or restrictive licenses (for example, Llama Community License, Gemma Terms, Qwen Research License on Qwen2.5-3B) so the image stays plainly redistributable.
+
+**Chosen in Phase 3** (scores in [docs/ai.md](docs/ai.md)): Qwen3.5-4B for Standard, and Granite 4.0 1B, fine-tuned here,
+for Lite. Both are Apache-2.0.
 
 **Selection is by benchmark, not reputation.** Use the evaluation suite in §7.6, and pick the best accuracy per GB per token/s.
 
@@ -239,6 +242,10 @@ Avoid models with custom or restrictive licenses (for example, Llama Community L
   "summary_for_user": "..."
 }
 ```
+
+**As built (Phase 3):** the model returns less than this, because every token costs time on an old PC: one cause, its
+evidence, one sentence, and high/medium/low. Code adds the next candidates from the rules, a fixed question if the answer
+is "unknown", and the playbooks, only for causes a check confirmed.
 
 Post-validation: confidence is clamped, IDs are checked against the session, and conflicting playbooks are resolved by the policy engine, not the model.
 
@@ -521,6 +528,20 @@ when the real ISO boots next to them in QEMU, without changing them. That is aft
 fix, it got 49 of 59 Linux cases (83%) and 45 of 47 Windows cases (96%); see [docs/diagnosis.md](docs/diagnosis.md).
 Open before Phase 1 can be called finished: a real Windows installation (Windows cases are fixtures so far), failing
 hardware, distributions other than Debian, and real PCs.
+
+**Phase 2 result (2026-12-22).** Repairs run on a copy-on-write layer in RAM, are checked by a full second diagnosis, and
+only then written, after the old blocks were saved on the stick. Of the 53 Linux faults that stop a PC, 52 are repaired
+and the guest starts again (48 automatically, 4 after an explicit OK); 48 on the first try. No case lost or changed an
+unrelated file, and undo restored every disk bit for bit. Of 49 Windows cases 14 are repaired; most of the others need the
+BCD and system-file work of Phase 4. See [docs/repair.md](docs/repair.md). Open: the exit criterion is met for Linux only.
+A real Windows installation, other distributions and real PCs are still untested.
+
+**Phase 3 result (2026-12-22).** llama.cpp, two models, 209 knowledge base articles, constrained answers, an evaluation
+set of 60 + 110 cases, training data from the fault harness, and a first LoRA (Lite model: 57% to 66%). On the held-out
+cases the right cause comes first in 71% (Standard) and 66% (Lite), against 53% for rules with knowledge search and 36% for
+the Phase 2 rules. No harmful pick. With half the processor time of 4 cores, the Standard model needs about a minute
+including loading. See [docs/ai.md](docs/ai.md). Open: the cases were written by an AI assistant, not collected from
+users; no 2015 PC was tested; the fine-tuned model isn't published yet, so builds elsewhere fall back to the original, which is hardly better than no AI.
 
 *Finding:* UEFI firmware based on EDK II repairs a GPT with one good copy by itself at power-on. Phase 2 must read the
 table again right before repairing it.

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import curses
 import textwrap
+import time
 from typing import Dict, List, Tuple
 
-from revive.report import WORDS, verdict
+from revive.report import WORDS, ai_text, hints, repair_text, verdict
 
-KEYS = "Up/Down select   Enter details   R scan again   S shell   B restart   P power off"
+KEYS = "Up/Down select  Enter details  T tell what you saw  R scan again  S shell  B restart  P power off"
+REPAIR_KEYS = "F repair  U undo  "
 
 
 def lines_for(f: Dict, width: int) -> List[Tuple[str, bool]]:
@@ -39,7 +41,7 @@ def _put(win, y: int, x: int, text: str, attr: int = 0) -> None:
             pass
 
 
-def _screen(win, data: Dict, saved: str) -> str:
+def _screen(win, data: Dict, saved: str, repairs: bool) -> str:
     try:
         curses.curs_set(0)
     except curses.error:
@@ -52,12 +54,15 @@ def _screen(win, data: Dict, saved: str) -> str:
                                       ("info", curses.COLOR_CYAN)), 1):
             curses.init_pair(i, c, -1)
             colors[sev] = curses.color_pair(i) | curses.A_BOLD
-    items, pos, detail, scroll = data["findings"], 0, False, 0
+    items, pos, detail, scroll = data["findings"] + hints(data), 0, False, 0
     while True:
         win.erase()
         h, w = win.getmaxyx()
         _put(win, 0, 1, f"SystemRevive {data['version']}", curses.A_BOLD)
         head = textwrap.wrap(verdict(data), max(w - 4, 20))
+        for line in ai_text(data) + repair_text(data)[:max(h - 14, 0)]:
+            head += textwrap.wrap(line, max(w - 4, 20), subsequent_indent="    ")
+        head = head[:max(h - 10, 1)]
         for i, line in enumerate(head):
             _put(win, 2 + i, 1, line, curses.A_BOLD)
         top, room = 3 + len(head), h - 6 - len(head)
@@ -78,7 +83,7 @@ def _screen(win, data: Dict, saved: str) -> str:
                 _put(win, y, 12, f["title"], curses.A_REVERSE if on else 0)
                 _put(win, y + 1, 12, f["target"], curses.A_DIM)
         _put(win, h - 2, 1, saved)
-        _put(win, h - 1, 1, "Up/Down scroll   Esc or Q back" if detail else KEYS, curses.A_REVERSE)
+        _put(win, h - 1, 1, "Up/Down scroll   Esc or Q back" if detail else (REPAIR_KEYS if repairs else "") + KEYS, curses.A_REVERSE)
         win.refresh()
         key = win.getch()
         if detail:
@@ -94,6 +99,12 @@ def _screen(win, data: Dict, saved: str) -> str:
             pos = max(pos - 1, 0)
         elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT) and items:
             detail, scroll = True, 0
+        elif key in (ord("f"), ord("F")) and repairs:
+            return "repair"
+        elif key in (ord("u"), ord("U")) and repairs:
+            return "undo"
+        elif key in (ord("t"), ord("T")):
+            return "tell"
         elif key in (ord("r"), ord("R")):
             return "rescan"
         elif key in (ord("s"), ord("S")):
@@ -104,8 +115,103 @@ def _screen(win, data: Dict, saved: str) -> str:
             return "poweroff"
 
 
-def show(data: Dict, saved: str = "") -> str:
-    """Returns rescan | shell | reboot | poweroff."""
+def show(data: Dict, saved: str = "", repairs: bool = False) -> str:
+    """Returns rescan | repair | undo | tell | shell | reboot | poweroff."""
     import os
     os.environ.setdefault("ESCDELAY", "50")
-    return curses.wrapper(_screen, data, saved)
+    return curses.wrapper(_screen, data, saved, repairs)
+
+
+def _ask(win, title: str, lines: List[str], word: str, seconds: int) -> bool:
+    end, typed, scroll = time.monotonic() + seconds, "", 0
+    win.timeout(250 if seconds else -1)
+    while True:
+        win.erase()
+        h, w = win.getmaxyx()
+        body = [x for l in lines for x in (textwrap.wrap(l, max(w - 4, 20), subsequent_indent="     ") or [""])]
+        scroll = max(0, min(scroll, len(body) - (h - 6)))
+        _put(win, 0, 1, title, curses.A_BOLD)
+        for i, line in enumerate(body[scroll:scroll + h - 6]):
+            _put(win, 2 + i, 2, line, curses.A_BOLD if line.lstrip().startswith("!") else 0)
+        if len(body) > h - 6:
+            _put(win, h - 3, 1, "Up/Down: more text", curses.A_DIM)
+        left = int(end - time.monotonic()) + 1
+        if seconds:
+            text = f"Writing starts in {max(left, 0)} seconds. Press any key to stop it."
+        elif word:
+            text = f"Type {word} and press Enter to write this to the disk. Esc: don't.   > {typed}"
+        else:
+            text = "Y: write this to the disk   N: don't"
+        _put(win, h - 1, 1, text, curses.A_REVERSE)
+        win.refresh()
+        key = win.getch()
+        if key == curses.KEY_RESIZE:
+            continue
+        if seconds:
+            if key != -1:
+                return False
+            if left <= 0:
+                return True
+        elif key in (curses.KEY_DOWN, curses.KEY_NPAGE):
+            scroll += 1 if key == curses.KEY_DOWN else h - 7
+        elif key in (curses.KEY_UP, curses.KEY_PPAGE):
+            scroll -= 1 if key == curses.KEY_UP else h - 7
+        elif key == 27 or (not word and key in (ord("n"), ord("N"))):
+            return False
+        elif not word:
+            if key in (ord("y"), ord("Y")):
+                return True
+        elif key in (10, 13, curses.KEY_ENTER):
+            if typed == word:
+                return True
+            typed = ""
+        elif key in (8, 127, curses.KEY_BACKSPACE):
+            typed = typed[:-1]
+        elif 32 <= key < 127:
+            typed = (typed + chr(key))[-12:]
+
+
+def ask(title: str, lines: List[str], word: str = "", seconds: int = 0) -> bool:
+    """Show what would be written. With `seconds`, silence means yes and any key no;
+    otherwise the user must press Y, or type `word`."""
+    import os
+    os.environ.setdefault("ESCDELAY", "50")
+    return curses.wrapper(_ask, title, lines, word, seconds)
+
+
+def _tell(win, title: str, lines: List[str]) -> str:
+    curses.curs_set(1)
+    text = ""
+    while True:
+        win.erase()
+        h, w = win.getmaxyx()
+        _put(win, 0, 1, title, curses.A_BOLD)
+        y = 2
+        for line in lines:
+            for part in textwrap.wrap(line, max(w - 4, 20)) or [""]:
+                _put(win, y, 1, part)
+                y += 1
+        shown = textwrap.wrap(text + "_", max(w - 6, 20), drop_whitespace=False)[-max(h - y - 4, 1):]
+        for i, part in enumerate(shown):
+            _put(win, y + 1 + i, 3, part, curses.A_BOLD)
+        _put(win, h - 1, 1, "Enter go on   Esc back", curses.A_REVERSE)
+        win.refresh()
+        try:
+            key = win.get_wch()
+        except curses.error:
+            continue
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            return text.strip()
+        if key == "\x1b":
+            return ""
+        if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            text = text[:-1]
+        elif isinstance(key, str) and key.isprintable() and len(text) < 600:
+            text += key
+
+
+def tell(title: str, lines: List[str]) -> str:
+    """A line of text from the user, "" if they went back."""
+    import os
+    os.environ.setdefault("ESCDELAY", "50")
+    return curses.wrapper(_tell, title, lines)

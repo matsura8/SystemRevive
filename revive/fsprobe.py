@@ -75,9 +75,36 @@ def _btrfs(sb: bytes) -> Optional[FsInfo]:
     return FsInfo("btrfs", str(uuid.UUID(bytes=sb[32:48])), sb[0x12B:0x22B].split(b"\0")[0].decode("utf-8", "replace"))
 
 
-def ntfs_volume_flags(f: BinaryIO) -> Optional[int]:
-    """Flags from $Volume (bit 0: dirty), read from MFT record 3."""
-    bs = _at(f, 0, 512)
+def extent(fs: FsInfo, at) -> int:
+    """Size in bytes of the file system (or volume) by its own account, 0 if
+    unknown. `at(offset, length)` reads relative to its start."""
+    if fs.type.startswith("ext"):
+        sb = at(1024, 1024)
+        high = struct.unpack_from("<I", sb, 0x150)[0] if struct.unpack_from("<I", sb, 96)[0] & 0x80 else 0
+        return (struct.unpack_from("<I", sb, 4)[0] | high << 32) << (10 + struct.unpack_from("<I", sb, 24)[0])
+    if fs.type == "ntfs":
+        bs = at(0, 512)
+        return (struct.unpack_from("<Q", bs, 40)[0] + 1) * struct.unpack_from("<H", bs, 11)[0]
+    if fs.type == "vfat":
+        bs = at(0, 512)
+        count = struct.unpack_from("<H", bs, 19)[0] or struct.unpack_from("<I", bs, 32)[0]
+        return count * struct.unpack_from("<H", bs, 11)[0]
+    if fs.type == "xfs":
+        sb = at(0, 512)
+        return struct.unpack_from(">Q", sb, 8)[0] * struct.unpack_from(">I", sb, 4)[0]
+    if fs.type == "btrfs":
+        return struct.unpack_from("<Q", at(65536 + 0x70, 8), 0)[0]
+    if fs.type == "swap":
+        return (struct.unpack_from("<I", at(1028, 4), 0)[0] + 1) * 4096
+    if fs.type == "lvm":
+        head = at(512, 512)
+        return struct.unpack_from("<Q", head, struct.unpack_from("<I", head, 20)[0] + 32)[0]
+    return 0
+
+
+def _ntfs_record(f: BinaryIO, number: int, base: int = 0):
+    """(record with sector fixups undone, cluster size, offset of the MFT)"""
+    bs = _at(f, base, 512)
     if _ntfs(bs) is None:
         return None
     bps = struct.unpack_from("<H", bs, 11)[0]
@@ -87,22 +114,53 @@ def ntfs_volume_flags(f: BinaryIO) -> Optional[int]:
     if bps not in (512, 1024, 2048, 4096) or not 512 <= rec <= 65536:
         return None
     mft = struct.unpack_from("<Q", bs, 48)[0] * bps * spc
-    r = bytearray(_at(f, mft + 3 * rec, rec))
+    r = bytearray(_at(f, base + mft + number * rec, rec))
     if len(r) < rec or r[:4] != b"FILE":
         return None
-    usa, n = struct.unpack_from("<HH", r, 4)      # undo the sector fixups
+    usa, n = struct.unpack_from("<HH", r, 4)
     for i in range(1, n):
         r[i * 512 - 2:i * 512] = r[usa + 2 * i:usa + 2 * i + 2]
+    return bytes(r), bps * spc, mft
+
+
+def _ntfs_attribute(r: bytes, kind: int) -> int:
+    """Offset of the first attribute of this kind, -1 if there's none."""
     off = struct.unpack_from("<H", r, 20)[0]
-    while off + 24 < rec:
-        kind, length = struct.unpack_from("<II", r, off)
-        if kind == 0xFFFFFFFF or length == 0:
-            return None
-        if kind == 0x70:                          # $VOLUME_INFORMATION
-            body = off + struct.unpack_from("<H", r, off + 20)[0]
-            return struct.unpack_from("<H", r, body + 10)[0]
+    while off + 24 < len(r):
+        this, length = struct.unpack_from("<II", r, off)
+        if this == kind:
+            return off
+        if this == 0xFFFFFFFF or length == 0:
+            break
         off += length
-    return None
+    return -1
+
+
+def ntfs_volume_flags(f: BinaryIO) -> Optional[int]:
+    """Flags from $Volume (bit 0: dirty), read from MFT record 3."""
+    got = _ntfs_record(f, 3)
+    off = _ntfs_attribute(got[0], 0x70) if got else -1       # $VOLUME_INFORMATION
+    if off < 0:
+        return None
+    return struct.unpack_from("<H", got[0], off + struct.unpack_from("<H", got[0], off + 20)[0] + 10)[0]
+
+
+def ntfs_live_areas(path: str, base: int):
+    """[(offset, length)] of the start of the MFT and of $LogFile: Windows
+    changes these as soon as it uses the volume."""
+    with open(path, "rb", buffering=0) as f:
+        got = _ntfs_record(f, 2, base)
+        if not got:
+            return []
+        r, cluster, mft = got
+        out = [(mft, 65536)]
+        off = _ntfs_attribute(r, 0x80)
+        if off >= 0 and r[off + 8]:                           # $DATA, kept outside the record
+            run = off + struct.unpack_from("<H", r, off + 32)[0]
+            nlen, noff = r[run] & 15, r[run] >> 4
+            start = int.from_bytes(r[run + 1 + nlen:run + 1 + nlen + noff], "little", signed=True)
+            out.append((start * cluster, 65536))
+        return out
 
 
 def probe(path: str) -> FsInfo:
@@ -125,9 +183,11 @@ def probe(path: str) -> FsInfo:
             return FsInfo("bitlocker")
         if head[512:520] == b"LABELONE":
             return FsInfo("lvm")
-        if head[4086:4096] in (b"SWAPSPACE2", b"SWAP-SPACE"):
+        # A hibernated Linux replaces the swap signature and keeps the rest.
+        asleep = head[4086:4095] in (b"S1SUSPEND", b"S2SUSPEND", b"ULSUSPEND")
+        if asleep or head[4086:4096] in (b"SWAPSPACE2", b"SWAP-SPACE"):
             return FsInfo("swap", str(uuid.UUID(bytes=head[1036:1052])),
-                          head[1052:1068].split(b"\0")[0].decode("utf-8", "replace"))
+                          head[1052:1068].split(b"\0")[0].decode("utf-8", "replace"), flags={"hibernated": asleep})
         # md 1.2 (4 KiB in) / 1.1 (start); 1.0 and 0.90 live at the end
         for off in (4096, 0, (size // 512 - 16) // 8 * 8 * 512, (size & ~0xFFFF) - 65536):
             sb = _at(f, off, 256)

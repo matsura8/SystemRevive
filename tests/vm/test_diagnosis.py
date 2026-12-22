@@ -49,7 +49,8 @@ def test_report_is_saved_on_the_stick(iso, runs_dir, tmp_path):
     stick = str(tmp_path / "stick.img")
     shutil.copy(iso, stick)
     image = os.path.getsize(iso)
-    os.truncate(stick, 2 << 30)
+    size = os.path.getsize(stick) + (1 << 30)
+    os.truncate(stick, size)
     for _ in range(2):
         r = boot(by_name("uefi"), stick, os.path.join(runs_dir, "stick"), until=DONE, keep_stick=True)
         assert "Report saved on this stick" in r.text, r.tail()
@@ -59,7 +60,7 @@ def test_report_is_saved_on_the_stick(iso, runs_dir, tmp_path):
         while block := orig.read(1 << 20):
             assert f.read(len(block)) == block, "the image itself was changed"
         start, count = (int.from_bytes(mbr[i:i + 4], "little") * 512 for i in (486, 490))
-        assert start >= image and start + count <= 2 << 30
+        assert start >= image and start + count <= size
         f.seek(start)
         part = str(tmp_path / "data.img")
         with open(part, "wb") as out:

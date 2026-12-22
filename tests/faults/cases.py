@@ -518,7 +518,7 @@ def _(img):
 # --- second set: written after the engine, run once before any fix (docs/diagnosis.md) ---------
 def to_lvm(img, extra=None):
     """The bios guest's root on an LVM volume (not started in QEMU: the guest has no LVM)."""
-    vg = "vg" + str(os.getpid())
+    vg = "vg" + os.urandom(4).hex()
     with img.mounted(1) as d:
         sh("tar", "-C", d, "-cf", img.path + ".tar", ".")
     udev = ["--config", "activation{udev_sync=0 udev_rules=0} global{locking_type=1}"]
@@ -657,6 +657,188 @@ def _(img):
 
 
 CASES[-1].live = "uefi.no_boot_entry"
+
+
+# --- third set: for the repairs, run once before any fix (docs/repair.md) -------------------------
+def _regback(d, names=("SYSTEM",)):
+    os.makedirs(f"{d}/Windows/System32/config/RegBack", exist_ok=True)
+    for n in names:
+        sh("cp", f"{d}/Windows/System32/config/{n}", f"{d}/Windows/System32/config/RegBack/{n}")
+
+
+@windows("regback-system-garbage", "win.registry.damaged")
+def _(d, boot):
+    _regback(d)
+    with open(f"{d}/Windows/System32/config/SYSTEM", "r+b") as f:
+        f.write(os.urandom(4096))
+    for n in ("LOG1", "LOG2"):
+        winfix._put(f"{d}/Windows/System32/config/SYSTEM.{n}")
+
+
+@windows("regback-software-missing", "win.registry.damaged", ("winuefi",))
+def _(d, boot):
+    _regback(d, ("SOFTWARE",))
+    os.unlink(f"{d}/Windows/System32/config/SOFTWARE")
+
+
+@windows("driver-off-and-hibernated", "win.driver.boot_disabled", ("winuefi",))
+def _(d, boot):
+    _system(d, stornvme=4)
+    with open(f"{d}/hiberfil.sys", "wb") as f:
+        f.write(b"HIBR" + b"\0" * 8188)
+
+
+@windows("driver-off-unfinished-registry", "win.driver.boot_disabled", ("winuefi",))
+def _(d, boot):
+    _system(d, storahci=4)
+    with open(f"{d}/Windows/System32/config/SYSTEM", "r+b") as f:
+        head = bytearray(f.read(512))
+        struct.pack_into("<I", head, 4, struct.unpack_from("<I", head, 8)[0] + 1)
+        x = 0
+        for (w,) in struct.iter_unpack("<I", bytes(head[:508])):
+            x ^= w
+        struct.pack_into("<I", head, 508, x)
+        f.seek(0)
+        f.write(head)
+
+
+@case("bitlocker-gpt-primary-zeroed", "winuefi", "disk.gpt.primary_damaged")
+def _(img):
+    img.write(img.parts()[3].start + 3, b"-FVE-FS-")
+    img.write(512, b"\0" * 512)
+
+
+def _forget_kernel_sums(d):
+    """As if the kernel came from another build than SystemRevive's."""
+    sh("bash", "-c", f"sed -i 's/^[0-9a-f]*/00000000000000000000000000000000/' {d}/var/lib/dpkg/info/linux-image-*.md5sums")
+
+
+@linux("kernel-missing-other-build", "linux.kernel.missing", True, ("uefi", "bios"))
+def _(d):
+    _forget_kernel_sums(d)
+    sh("bash", "-c", f"rm {d}/boot/vmlinuz-*")
+
+
+@linux("modules-missing-other-build", "linux.modules.missing", True)
+def _(d):
+    _forget_kernel_sums(d)
+    sh("bash", "-c", f"rm -r {d}/usr/lib/modules/*")
+
+
+@linux("new-kernel-damaged-old-one-fine", "linux.kernel.damaged", True)
+def _(d):
+    _forget_kernel_sums(d)
+    v = next(n for n in os.listdir(f"{d}/usr/lib/modules"))
+    new = v.replace("6.12.", "6.13.", 1)
+    os.makedirs(f"{d}/usr/lib/modules/{new}/kernel")
+    winfix._put(f"{d}/usr/lib/modules/{new}/kernel/x.ko")
+    winfix._put(f"{d}/boot/vmlinuz-{new}", b"")
+    sh("cp", f"{d}/boot/initrd.img-{v}", f"{d}/boot/initrd.img-{new}")
+    edit(f"{d}/boot/grub/grub.cfg", re.escape(v), new)
+
+
+@linux("three-faults-at-once", "linux.fstab.missing_device", True, ("uefi", "bios"),
+       also=["linux.initramfs.missing", "linux.grub.config_missing"])
+def _(d):
+    sh("bash", "-c", f"rm {d}/boot/initrd.img-* {d}/boot/grub/grub.cfg")
+    with open(f"{d}/etc/fstab", "a") as f:
+        f.write(f"UUID={MISSING} /data ext4 defaults 0 2\n")
+
+
+@case("superblock-hides-missing-initramfs", "uefi", "fs.superblock_damaged", True)
+def _(img):
+    with img.mounted(2) as d:
+        sh("bash", "-c", f"rm {d}/boot/initrd.img-*")
+    img.write(img.parts()[2].start + 1024, b"\0" * 1024)
+
+
+def after_convert(kind, fn):
+    def inject(img):
+        convert(kind)(img)
+        with img.mounted(1) as d:
+            fn(d)
+    return inject
+
+
+for _k in ("xfs", "btrfs"):
+    case(f"{_k}-initramfs-missing", "bios", "linux.initramfs.missing", True)(
+        after_convert(_k, lambda d: sh("bash", "-c", f"rm {d}/boot/initrd.img-*")))
+    case(f"{_k}-grub-cfg-missing", "bios", "linux.grub.config_missing", True)(
+        after_convert(_k, lambda d: os.unlink(f"{d}/boot/grub/grub.cfg")))
+case("lvm-grub-cfg-missing", "bios", "linux.grub.config_missing", None)(
+    lambda img: to_lvm(img, lambda d: os.unlink(f"{d}/boot/grub/grub.cfg")))
+
+
+@case("linux-hibernated", "bios", "linux.initramfs.missing", None)
+def _(img):
+    with img.mounted(1) as d:
+        sh("bash", "-c", f"rm {d}/boot/initrd.img-*")
+    img.write(img.parts()[2].start + 4086, b"S1SUSPEND\0")
+
+
+def separate_boot(fn):
+    """The bios guest with /boot on a partition of its own (in place of the swap)."""
+    def inject(img):
+        with img.dev(2) as dev:
+            sh("wipefs", "-a", dev)
+            sh("mkfs.ext4", "-q", "-F", dev)
+            new = sh("blkid", "-p", "-s", "UUID", "-o", "value", dev).strip()
+        with img.whole() as (disk, parts), tempfile.TemporaryDirectory() as d:
+            sh("mount", parts[1], d)
+            try:
+                os.rename(f"{d}/boot", f"{d}/boot.old")
+                os.mkdir(f"{d}/boot")
+                old = re.search(r"UUID=(\S+)\s+/\s", open(f"{d}/etc/fstab").read()).group(1)
+                edit(f"{d}/etc/fstab", r"^UUID=\S+\s+\S+\s+swap.*$", f"UUID={new} /boot ext4 defaults 0 2")
+                sh("mount", parts[2], f"{d}/boot")
+                try:
+                    sh("bash", "-c", f"cp -a {d}/boot.old/. {d}/boot/ && rm -r {d}/boot.old")
+                    edit(f"{d}/boot/grub/grub.cfg", r"(--fs-uuid.*)" + old, r"\g<1>" + new)
+                    edit(f"{d}/boot/grub/grub.cfg", r"(\s(?:linux|initrd)\s+)/boot/", r"\1/")
+                    sh("grub-install", "--target=i386-pc", f"--boot-directory={d}/boot", disk)
+                    if fn:
+                        fn(d)
+                finally:
+                    sh("umount", f"{d}/boot")
+            finally:
+                sh("umount", d)
+    return inject
+
+
+case("separate-boot-healthy", "bios", "")(separate_boot(None))
+case("separate-boot-initramfs-missing", "bios", "linux.initramfs.missing", True)(
+    separate_boot(lambda d: sh("bash", "-c", f"rm {d}/boot/initrd.img-*")))
+case("separate-boot-kernel-missing", "bios", "linux.kernel.missing", True)(
+    separate_boot(lambda d: sh("bash", "-c", f"rm {d}/boot/vmlinuz-*")))
+case("separate-boot-grub-cfg-missing", "bios", "linux.grub.config_missing", True)(
+    separate_boot(lambda d: os.unlink(f"{d}/boot/grub/grub.cfg")))
+
+THIRD = [c.id for c in CASES[[c.id for c in CASES].index("regback-system-garbage-uefi"):]]
+
+
+# What repairing must lead to: "auto" (also without asking) unless listed here.
+#   ask = works, but only after the user's explicit OK     no = refused, with a reason
+#   partly = the main fault is repaired, another one isn't
+REPAIR = {
+    "win-two-faults": "partly",
+    **dict.fromkeys(("mbr-sector-zeroed", "gpt-both-zeroed", "esp-deleted", "mbr-root-entry-lost", "win-partition-lost",
+                     "win-esp-deleted", "driver-off-and-hibernated",
+                     "bitlocker-gpt-primary-zeroed"), "ask"),
+    # a repair could do damage
+    **dict.fromkeys(("linux-hibernated", "driver-off-unfinished-registry"), "no"),
+    # gone for good
+    **dict.fromkeys(("ext4-wiped", "ntfs-mft-destroyed", "root-full", "windows-drive-full"), "no"),
+    # no backup to restore from
+    **dict.fromkeys(("system-hive-missing", "system-hive-garbage-uefi", "system-hive-garbage-bios", "software-hive-zeroed",
+                     "system-hive-cut-short", "volmgr-missing"), "no"),
+    # needs Windows' own tools or a new BCD (Phase 4)
+    **dict.fromkeys(("bcd-missing-uefi", "bcd-missing-bios", "bcd-garbage-uefi", "bcd-garbage-bios", "bcd-empty",
+                     "bcd-no-windows-entry", "bcd-wrong-partition-uefi", "bcd-wrong-partition-bios", "bootmgfw-missing",
+                     "bootmgr-missing", "winload-missing-uefi", "winload-missing-bios", "ntoskrnl-missing-uefi",
+                     "ntoskrnl-missing-bios", "ntdll-empty", "update-pending", "bluescreen-7b", "ntfs-dirty",
+                     "win-esp-formatted", "win-esp-destroyed", "bitlocker-bcd-missing", "loader-path-wrong",
+                     "bcd-cut-short-uefi", "bcd-cut-short-bios", "bootmgfw-empty", "win-boot-partition-formatted"), "no"),
+}
 
 
 def base_image(name, fixtures="/fixtures"):

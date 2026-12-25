@@ -57,6 +57,9 @@ echo "$EDITION" > "$WORK/config/includes.chroot/etc/systemrevive-edition"
 # A PC clock that is earlier than this was reset (empty CMOS battery).
 date +%s > "$WORK/config/includes.chroot/etc/systemrevive-build"
 
+# In BIOS mode a stick is the first disk itself. This starts the second one from the stick's menu.
+cp /usr/lib/syslinux/modules/bios/chain.c32 "$WORK/config/bootloaders/isolinux/"
+
 # Files from a Windows checkout lose their exec bits; restore them.
 chmod +x "$WORK"/auto/* "$WORK"/config/hooks/live/* \
          "$WORK"/config/includes.chroot/usr/bin/* 2>/dev/null || true
@@ -77,7 +80,17 @@ fi
 
 mkdir -p "$OUT"
 NAME="systemrevive-${EDITION}-$(date -u +%Y%m%d).iso"
-cp "$ISO" "$OUT/$NAME"
+SUM=$(sha256sum < "$ISO" | cut -d' ' -f1)
+echo "$SUM  $NAME" > "$OUT/$NAME.sha256"
 cp build.log "$OUT/${NAME%.iso}.build.log"
-( cd "$OUT" && sha256sum "$NAME" > "$NAME.sha256" )
+# Docker Desktop's shared folders sometimes fail with "Cannot allocate memory" on files of this size: try again, and compare.
+for try in 1 2 failed; do
+    if [ $try = failed ]; then          # scripts/build.ps1 fetches it in another way
+        rm -f "$OUT/$NAME"
+        echo "==> The image couldn't be copied to $OUT. It is in $ISO." >&2
+        exit 3
+    fi
+    dd if="$ISO" of="$OUT/$NAME" bs=1M status=none && [ "$(sha256sum < "$OUT/$NAME" | cut -d' ' -f1)" = "$SUM" ] && break
+    sleep 10
+done
 echo "==> Built $OUT/$NAME ($(du -h "$OUT/$NAME" | cut -f1))"

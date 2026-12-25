@@ -5,7 +5,7 @@ import os
 import struct
 from typing import Optional, Set
 
-from revive.repair import Cannot, Context, playbook
+from revive.repair import PRESS_W, Cannot, Context, playbook
 from revive.storage import Volume, human
 
 MIB = 1 << 20
@@ -78,6 +78,8 @@ def check(ctx, f):
     kind = v.fs.type
     if kind == "btrfs":
         raise Cannot("Btrfs repairs can make things worse. Copy the data off, then use 'btrfs check' from the shell.")
+    if kind == "ntfs" and f.id == "fs.corrupt":
+        raise Cannot(PRESS_W)
     before = _names(ctx, v)
     if kind.startswith("ext"):
         fix_ext(ctx, v)

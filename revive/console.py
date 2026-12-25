@@ -116,21 +116,25 @@ def diagnose(status: Status, out: TextIO, repairs: Optional[Dict] = None, everyt
     """Examine the PC and save the report: (scan, report data). everything = also all program files and malware."""
     import contextlib
 
-    from revive import stick
+    from revive import handoff, stick, winmedia
     from revive.scan import Scan
 
     with contextlib.ExitStack() as stack:
-        folder = ""
-        if everything:
-            try:
-                folder = os.path.join(stack.enter_context(stick.opened(_cmdline())), "clamav")
-            except (stick.NoStick, OSError, subprocess.SubprocessError):
-                pass
+        folder, media, reported = "", [], {}
+        try:
+            with contextlib.ExitStack() as first:
+                base = (stack if everything else first).enter_context(stick.opened(_cmdline()))
+                folder, media, reported = os.path.join(base, "clamav"), winmedia.look(base), handoff.lost_files(base)
+        except (stick.NoStick, OSError, subprocess.SubprocessError):
+            pass
         scan = Scan(progress=_progress(out), thorough=everything, malware=folder if everything else None,
-                    keys=keys or {}).run()
+                    keys=keys or {}, reported=reported)
+        scan.media = media
+        scan.run()
     data = scan.to_dict()
     if repairs:
         data["repairs"] = repairs
+    data["windows_tools"] = any(not handoff.refusal(scan, j) for j in handoff.jobs(scan))
     save_report(status, data, out)
     return scan, data
 
@@ -215,11 +219,13 @@ def unlock(status: Status, out: TextIO, scan, keys: Dict[str, str]) -> str:
                      "Type the 48-digit recovery key" + (", or the drive's password." if c.password else ". The dashes don't matter."),
                      "It's often in the Microsoft account of the PC's owner (aka.ms/recoverykey), or with the company's IT department. "
                      "The first characters of the ID tell you which key it is. A PIN or Windows password doesn't work here."]
+            if c.tpm:
+                lines.append("Windows opens this drive with the PC's security chip (TPM). The chip gives the key only to Windows, so SystemRevive has to ask.")
         else:
             lines = [f"Drive: {v.describe()}", "", "Type the passphrase that Linux asks for when it starts.",
                      "The keyboard layout here is US English."]
         lines += ["", "The drive is opened for reading only; a repair (F) writes to it only after you agree. "
-                  "The key stays in memory until the PC is turned off or you open the shell. "
+                  "The key stays in memory until the PC is turned off or you open the shell; only W may pass it on, and says so first. "
                   "The report on this stick isn't encrypted, and will name what is found on the drive."]
         while True:
             typed = tui.tell("Unlock an encrypted drive", ([f"Not opened: {wrong}", ""] if wrong else []) + lines, secret=True)
@@ -240,13 +246,19 @@ def unlock(status: Status, out: TextIO, scan, keys: Dict[str, str]) -> str:
 
 def repair(status: Status, out: TextIO, scan, data: Dict, auto: bool, keys: Optional[Dict[str, str]] = None):
     """Try repairs, ask, write them: (scan, report data) afterwards."""
+    import contextlib
     from revive import repair as engine, stick, tui, undo
 
     def finish(note: str, applied: int = 0):
         mirror_to_serial(status, lines=[f"REVIVE-REPAIR: done applied={applied}" + (f" note={note}" if note else "")])
         return scan, data
 
-    trial = engine.try_repairs(scan, max_risk=2 if auto else 3, warnings=not auto, progress=_progress(out))
+    with contextlib.ExitStack() as stack:
+        try:                                     # there may be a Windows ISO on the stick
+            media = stack.enter_context(stick.opened(_cmdline()))
+        except (stick.NoStick, OSError, subprocess.SubprocessError):
+            media = ""
+        trial = engine.try_repairs(scan, max_risk=2 if auto else 3, warnings=not auto, progress=_progress(out), media=media)
     try:
         data["repairs"] = trial.to_dict()
         if not trial.steps:
@@ -285,13 +297,73 @@ def repair(status: Status, out: TextIO, scan, data: Dict, auto: bool, keys: Opti
     return finish("", len(done["steps"]))
 
 
+def windows_tools(status: Status, out: TextIO, scan) -> str:
+    """Prepare a restart into Windows' own recovery system, which repairs what only Windows can. Returns what to tell the user."""
+    from revive import bcd, handoff, stick, tui
+    from revive.repair import Cannot
+    jobs, why = [], ""
+    for job in handoff.jobs(scan):
+        reason = handoff.refusal(scan, job)
+        if reason:
+            why = why or reason
+        else:
+            jobs.append(job)
+    if not jobs:
+        return why or "No Windows was found that its own tools could repair."
+    job = next((j for j in jobs if tui.ask("Repair with Windows' own tools", handoff.describe(j), word="YES", yes="start")), None)
+    if not job:
+        return "Nothing was changed."
+    out.write("\033[2J\033[H\n")
+    try:
+        signature, start = stick.position()
+        with stick.opened(_cmdline()) as base:
+            todo = handoff.prepare(scan, job, base, bcd.Place("", "", start, signature), _progress(out))
+    except (Cannot, stick.NoStick, OSError, subprocess.SubprocessError) as exc:
+        mirror_to_serial(status, lines=[f"REVIVE-HANDOFF: refused why={' '.join(str(exc).split())[:200]}"])
+        return f"Windows' own tools can't be started: {exc}"
+    mirror_to_serial(status, lines=[f"REVIVE-HANDOFF: ready tasks={','.join(job.tasks)} by_hand={int(bool(todo))}"])
+    lines = ["Everything is ready. The PC restarts into its own Windows recovery system and works there by itself. Leave the stick in.", "",
+             *([todo, ""] if todo else []),
+             "When it's done, start from this stick again to see what was repaired" + ("." if todo else ", if the PC doesn't do that by itself.")]
+    if tui.ask("Restart", lines, seconds=0 if todo else AUTO_WAIT, what="The PC restarts", yes="restart now"):
+        subprocess.run(["systemctl", "reboot"], check=False)
+        signal.pause()
+    return "Windows' own tools will run at the next start from the internal disk. Leave the stick in for that."
+
+
+def windows_tools_done(status: Status, out: TextIO, scan, data: Dict) -> bool:
+    """Read what Windows' tools did since the last start, and tidy up. True if there was anything."""
+    from revive import handoff, stick
+    if not handoff_possible():
+        return False
+    with stick.opened(_cmdline()) as base:
+        found = handoff.finish(scan, base, _progress(out))
+    if found:
+        data["handoff"] = found
+        save_report(status, data, out)
+    return bool(found)
+
+
+def handoff_possible() -> bool:
+    from revive import stick
+    try:
+        stick.position()
+        return True
+    except (stick.NoStick, OSError):
+        return False
+
+
 def undo_last(status: Status, out: TextIO, interrupted: bool = False, auto: bool = False) -> str:
     """Take the latest repair back. Returns what happened, for the user."""
     from revive import stick, tui, undo
     try:
         with stick.opened(_cmdline()) as base:
             disks = undo.disk_list()
-            for s in undo.sessions(os.path.join(base, "undo")):
+            found = undo.sessions(os.path.join(base, "undo"))
+            if interrupted:
+                from revive import handoff
+                found += [s for f in handoff.folders(base) for s in undo.sessions(os.path.join(f, "undo"))]
+            for s in found:
                 if s.info["state"] not in (("writing", "undoing") if interrupted else ("done", "writing", "undoing")):
                     continue
                 try:
@@ -325,6 +397,7 @@ def run(out: TextIO = sys.stdout) -> int:
         keys: Dict[str, str] = {}            # of encrypted drives; never written anywhere
         from revive.ai import Assistant
         helper = Assistant(status.ai_tier)
+        handed = False                       # were Windows' own tools at work since the last start?
         repairs, auto, note = status.mode in ("auto", "assist"), status.mode == "auto" and first, ""
         while True:
             try:
@@ -337,9 +410,14 @@ def run(out: TextIO = sys.stdout) -> int:
                     helper.start()
                     scan, data = diagnose(status, out, keys=keys)
                     fresh = True
+                    if first and repairs:
+                        try:
+                            handed = windows_tools_done(status, out, scan, data)
+                        except Exception:            # the findings stand without it
+                            _report_error(status)
                 open(marker, "w").close()
                 from revive import tui
-                if auto and any(f["severity"] == "critical" for f in data["findings"]):
+                if auto and not handed and any(f["severity"] == "critical" for f in data["findings"]):
                     auto = False
                     helper.close()               # repairs need the memory for the trial copy
                     try:
@@ -392,6 +470,17 @@ def run(out: TextIO = sys.stdout) -> int:
             if choice == "tell":
                 try:
                     note = _tell(status, out, helper, data)
+                except Exception as exc:
+                    _report_error(status)
+                    note = f"This stopped unexpectedly: {type(exc).__name__}: {exc}"
+                continue
+            if choice == "windows":
+                helper.close()
+                out.write("\033[2J\033[H\n")
+                try:
+                    if scan is None:             # the results are from before the shell was opened
+                        scan, data = diagnose(status, out, keys=keys)
+                    note = windows_tools(status, out, scan)
                 except Exception as exc:
                     _report_error(status)
                     note = f"This stopped unexpectedly: {type(exc).__name__}: {exc}"

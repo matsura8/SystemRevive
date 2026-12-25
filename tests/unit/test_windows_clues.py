@@ -138,10 +138,12 @@ def test_registry_file_walk(tmp_path):
     assert winclues.hive_damage(p) == "is cut short"
 
 
-def test_new_causes_never_start_a_repair_and_stay_out_of_the_ais_list():
+def test_new_causes_only_lead_to_exact_file_copies_and_stay_out_of_the_ais_list():
     from revive.ai import system_prompt
     new = [c for c in CAUSES.values() if not c.for_ai]
-    assert len(new) > 15 and not [c.id for c in new if c.repair or c.id in system_prompt()]
+    assert len(new) > 15 and not [c.id for c in new if c.id in system_prompt()]
+    assert {c.id for c in new if c.repair} == {"win.system_files.damaged", "win.driver.file_missing", "win.component_store.damaged"}
+    assert {c.repair for c in new} == {"", "win.sfc", "win.store.restore"}
 
 
 # --- what the AI gets to see -------------------------------------------------------

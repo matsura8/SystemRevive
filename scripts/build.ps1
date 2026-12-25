@@ -37,4 +37,12 @@ if (-not $NoAI) {
 docker run --rm --privileged `
     -v "${repo}:/src" -v systemrevive-build:/build @ai `
     systemrevive-build $Edition
-if ($LASTEXITCODE) { throw "ISO build failed (see .\out\*.build.log)" }
+if ($LASTEXITCODE -eq 3) {
+    # The image is finished, but Docker's shared folder couldn't take it. Send it through the container's output instead.
+    $sum = Get-ChildItem "$repo\out\*.iso.sha256" | Sort-Object LastWriteTime | Select-Object -Last 1
+    $iso = $sum.FullName -replace '\.sha256$'
+    cmd /c "docker run --rm --entrypoint sh -v systemrevive-build:/build systemrevive-build -c ""cat /build/work/*.iso"" > ""$iso"""
+    if ((Get-FileHash $iso).Hash -ne (Get-Content $sum).Split(' ')[0]) { Remove-Item $iso; throw 'copying the finished ISO failed' }
+    Write-Host "==> Built $iso"
+}
+elseif ($LASTEXITCODE) { throw "ISO build failed (see .\out\*.build.log)" }

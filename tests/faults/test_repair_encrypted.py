@@ -58,8 +58,13 @@ def key_of(img):
 
 
 def nothing_left(disk):
-    out = subprocess.run("losetup -l -n -O BACK-FILE; dmsetup ls", shell=True, capture_output=True, text=True).stdout
-    assert disk not in out and os.path.basename(disk) not in out
+    """Devices are gone once nobody has them open. With many tests at once that can take a moment."""
+    for _ in range(20):
+        out = subprocess.run("losetup -l -n -O BACK-FILE; dmsetup ls", shell=True, capture_output=True, text=True).stdout
+        if disk not in out and os.path.basename(disk) not in out:
+            return
+        time.sleep(0.5)
+    assert False, f"still in use after 10 s: {[x for x in out.splitlines() if os.path.basename(disk) in x]}"
 
 
 def check(c, img, tmp_path, want):
@@ -324,3 +329,31 @@ def test_command_line(tmp_path):
     assert digest(img.path) != before
     r = run("undo", "--backup", base)
     assert r.returncode == 0 and digest(img.path) == before, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("always", [False, True], ids=["once", "always"])
+def test_drive_that_does_not_open_for_the_repair(always, tmp_path, monkeypatch):
+    """It's tried a second time. If that fails too, the report says why."""
+    from revive.storage import Storage
+    c = next(c for c in LINUX if c.id == "fstab-missing-device-uefi")
+    img = sealed.linux(str(tmp_path / f"{os.urandom(4).hex()}.raw"), with_lvm=True)
+    with img.dev(img.num):
+        c.inject(img)
+    keys, tries, real_open = key_of(img), [], Storage._open_with
+
+    def fails(self, v, key):
+        if self.writable and (always or not tries):
+            tries.append(v.name)
+            return "", "Cannot allocate memory"
+        return real_open(self, v, key)
+    monkeypatch.setattr(Storage, "_open_with", fails)
+    trial = repair.try_repairs(Scan(images=[img.path], firmware="uefi", keys=keys).run())
+    try:
+        assert tries
+        if always:
+            assert any(x["id"] == c.expect and "Cannot allocate memory" in x["why"] for x in trial.failed), trial.failed
+        else:
+            assert c.expect in [s.cause for s in trial.steps], trial.failed
+    finally:
+        trial.close()
+    nothing_left(img.path)

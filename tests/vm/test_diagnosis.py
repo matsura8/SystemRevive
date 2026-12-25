@@ -11,7 +11,7 @@ import sys
 import pytest
 
 from firmware import by_name
-from qemu import boot
+from qemu import boot, copy_patiently
 from test_internal_disk import sha256
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "faults"))
@@ -46,15 +46,16 @@ def test_finds_fault(c, iso, runs_dir):
 
 def test_report_is_saved_on_the_stick(iso, runs_dir, tmp_path):
     """Two starts from the same writable stick: one partition, two reports."""
-    stick = str(tmp_path / "stick.img")
-    shutil.copy(iso, stick)
-    image = os.path.getsize(iso)
+    stick, own = str(tmp_path / "stick.img"), str(tmp_path / "original.iso")
+    copy_patiently(iso, own)
+    shutil.copy(own, stick)
+    image = os.path.getsize(own)
     size = os.path.getsize(stick) + (1 << 30)
     os.truncate(stick, size)
     for _ in range(2):
         r = boot(by_name("uefi"), stick, os.path.join(runs_dir, "stick"), until=DONE, keep_stick=True)
         assert "Report saved on this stick" in r.text, r.tail()
-    with open(stick, "rb") as f, open(iso, "rb") as orig:
+    with open(stick, "rb") as f, open(own, "rb") as orig:
         mbr, old = f.read(512), orig.read(512)
         assert mbr[:478] + mbr[494:] == old[:478] + old[494:], "more than the new entry changed"
         while block := orig.read(1 << 20):

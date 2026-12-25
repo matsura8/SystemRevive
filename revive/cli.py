@@ -121,8 +121,13 @@ def _cmd_repair(args: argparse.Namespace) -> int:
     def say(text: str) -> None:
         print(f"{text} ...", file=sys.stderr, flush=True)
     scan = Scan(images=args.image, firmware=args.firmware, progress=say, keys=_ask_keys(args) if args.unlock else None).run()
-    trial = repair.try_repairs(scan, max_risk=2 if args.yes and not args.allow_risky else 3, warnings=not args.critical_only,
-                               progress=say)
+    with contextlib.ExitStack() as stack:
+        media = args.windows or ""
+        if not media and not args.image:                 # there may be a Windows ISO on the stick
+            with contextlib.suppress(stick.NoStick, OSError):
+                media = stack.enter_context(stick.opened(open("/proc/cmdline").read()))
+        trial = repair.try_repairs(scan, max_risk=2 if args.yes and not args.allow_risky else 3, warnings=not args.critical_only,
+                                   progress=say, media=media)
     try:
         after = trial.after or scan
         if args.trial or not trial.steps:
@@ -260,6 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--yes", action="store_true", help="write without asking (never the risky ones)")
     r.add_argument("--allow-risky", action="store_true", help="with --yes: also those that need an explicit OK")
     r.add_argument("--critical-only", action="store_true", help="leave problems alone that don't stop the PC from starting")
+    r.add_argument("--windows", metavar="PATH", help="take missing Windows files from this ISO or folder (default: an ISO on the stick)")
     r.add_argument("--backup", metavar="DIR", help="where to save the old contents (default: the SystemRevive stick)")
     r.set_defaults(func=_cmd_repair)
 

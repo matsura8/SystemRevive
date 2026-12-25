@@ -9,6 +9,7 @@ fails to boot (checked in QEMU by test_faults_stop_boot).
 import os
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -427,7 +428,7 @@ def _(d, boot):
 
 @windows("update-pending", "win.update.pending", ("winuefi",))
 def _(d, boot):
-    os.makedirs(f"{d}/Windows/WinSxS")
+    os.makedirs(f"{d}/Windows/WinSxS", exist_ok=True)
     with open(f"{d}/Windows/WinSxS/pending.xml", "w") as f:
         f.write("<PendingTransaction/>")
 
@@ -472,6 +473,21 @@ def _(img):
 def _(img):
     with img.dev(3) as dev:
         sh("ntfsfix", dev)
+
+
+@case("ntfs-folder-list-damaged", "winuefi", "fs.corrupt", also=["win.loader.missing", "win.system_files.missing"])
+def _(img):
+    with img.mounted(3) as d:                      # enough files that the list doesn't fit next to the folder's name
+        for i in range(400):
+            open(f"{d}/Windows/System32/some-long-file-name-{i}.dll", "w").close()
+    with img.dev(3) as dev:
+        text = subprocess.run(["ntfsinfo", "-f", "-v", "-F", "/Windows/System32", dev], capture_output=True, text=True).stdout
+        runs = re.findall(r"^\s+0x[0-9a-f]+\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)$", text.split("$INDEX_ALLOCATION")[1], re.M)
+        size = int(re.search(r"Cluster Size: (\d+)", subprocess.run(["ntfsinfo", "-m", dev], capture_output=True, text=True).stdout).group(1))
+        with open(dev, "r+b") as f:
+            for at, n in runs:
+                f.seek(int(at, 16) * size)
+                f.write(os.urandom(int(n, 16) * size))
 
 
 @case("win-esp-formatted", "winuefi", "win.bcd.missing", also=["win.bootmgr.missing"])
@@ -873,6 +889,12 @@ def _(d, boot):
     _system(d, extra={"oldav": {"@Start": 1, "@Type": 2, "@ErrorControl": 1, "@ImagePath": "system32\\drivers\\oldav.sys"}})
 
 
+@windows("driver-gone-and-antivirus-left-one", "win.driver.file_missing", ("winuefi",))
+def _(d, boot):
+    _system(d, extra={"oldav": {"@Start": 1, "@Type": 2, "@ErrorControl": 1, "@ImagePath": "system32\\drivers\\oldav.sys"}})
+    os.unlink(f"{d}/Windows/System32/drivers/volsnap.sys")
+
+
 @windows("disk-filter-gone", "win.driver.filter_broken", ("winuefi",))
 def _(d, boot):
     _system(d, control={"Class": {winfix.CLASS: {"@UpperFilters": ["partmgr", "snapman"]}}})
@@ -1017,7 +1039,6 @@ THIRD = [c.id for c in CASES[[c.id for c in CASES].index("regback-system-garbage
 #   ask = works, but only after the user's explicit OK     no = refused, with a reason
 #   partly = the main fault is repaired, another one isn't
 REPAIR = {
-    "win-two-faults": "partly",
     **dict.fromkeys(("mbr-sector-zeroed", "gpt-both-zeroed", "esp-deleted", "mbr-root-entry-lost", "win-partition-lost",
                      "win-esp-deleted", "driver-off-and-hibernated",
                      "bitlocker-gpt-primary-zeroed"), "ask"),
@@ -1028,20 +1049,24 @@ REPAIR = {
     # no backup to restore from
     **dict.fromkeys(("system-hive-missing", "system-hive-garbage-uefi", "system-hive-garbage-bios", "software-hive-zeroed",
                      "system-hive-cut-short", "volmgr-missing"), "no"),
-    # needs Windows' own tools or a new BCD (Phase 4)
+    # how Windows starts: always asks first, until more versions of Windows were tested
     **dict.fromkeys(("bcd-missing-uefi", "bcd-missing-bios", "bcd-garbage-uefi", "bcd-garbage-bios", "bcd-empty",
                      "bcd-no-windows-entry", "bcd-wrong-partition-uefi", "bcd-wrong-partition-bios", "bootmgfw-missing",
-                     "bootmgr-missing", "winload-missing-uefi", "winload-missing-bios", "ntoskrnl-missing-uefi",
-                     "ntoskrnl-missing-bios", "ntdll-empty", "update-pending", "bluescreen-7b", "ntfs-dirty",
-                     "win-esp-formatted", "win-esp-destroyed", "bitlocker-bcd-missing", "loader-path-wrong",
-                     "bcd-cut-short-uefi", "bcd-cut-short-bios", "bootmgfw-empty", "win-boot-partition-formatted"), "no"),
-    **{i: "no" for i in FOURTH},                 # these checks only report
+                     "bootmgr-missing", "win-esp-formatted", "win-esp-destroyed", "loader-path-wrong", "win-two-faults",
+                     "bcd-cut-short-uefi", "bcd-cut-short-bios", "bootmgfw-empty", "win-boot-partition-formatted"), "ask"),
+    # needs Windows' own tools, or the key of the drive
+    **dict.fromkeys(("update-pending", "bluescreen-7b", "ntfs-dirty", "ntfs-folder-list-damaged", "bitlocker-bcd-missing"), "no"),
+    **{i: "no" for i in FOURTH},                 # these checks only report, except:
+    **dict.fromkeys(("core-file-bit-flipped", "essential-driver-file-gone"), "auto"),
+    "driver-gone-and-antivirus-left-one": "partly",       # the scanner's entry stays, as a warning
 }
 
 
 def base_image(name, fixtures="/fixtures"):
     path = f"{fixtures}/{name}.raw"
-    if name.startswith("win") and not os.path.exists(path):
+    here = os.path.dirname(os.path.abspath(__file__))
+    made_by = max(os.path.getmtime(f"{here}/{n}") for n in ("winfix.py", "winmade.py", "regf.py"))
+    if name.startswith("win") and (not os.path.exists(path) or os.path.getmtime(path) < made_by):
         tmp = f"{path}.{os.getpid()}"
         (winfix.make_uefi if name == "winuefi" else winfix.make_bios)(tmp)
         os.replace(tmp, path)

@@ -1,7 +1,8 @@
 """Keys for encrypted drives: what the user typed, and which key a drive wants.
 
 A key is only ever kept in memory. It reaches cryptsetup through a pipe, never as an argument, so it can't
-show up in the report, in the list of commands, or in anything the AI gets.
+show up in the report, in the list of commands, or in anything the AI gets. The one exception is handoff.py: Windows'
+own tools need the recovery key after a restart, and get it in two halves, one on the stick and one on the PC.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ class Crypt:
     label: str = ""                            # BitLocker: "PC-NAME Windows 12/23/2026"
     key_ids: List[str] = field(default_factory=list)      # recovery keys that fit, as Windows shows them
     password: bool = False                     # BitLocker: can also be opened with a password
+    tpm: bool = False                          # BitLocker: the PC's security chip opens it for an unchanged Windows startup
     free: bool = False                         # protection is paused: the key lies open on the drive
     opened: bool = False
     problem: str = ""                          # why the key didn't open it
@@ -75,6 +77,8 @@ def parse_dump(text: str) -> Crypt:
             c.key_ids.append(guid.upper())
         elif how.startswith("passphrase"):
             c.password = True
+        elif how.startswith("TPM"):
+            c.tpm = True
         elif how.startswith("clear"):
             c.free = True
     return c

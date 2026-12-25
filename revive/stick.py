@@ -13,7 +13,7 @@ import os
 import struct
 import subprocess
 import time
-from typing import Dict, Iterator, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from revive import fsprobe, report
 from revive.storage import LABEL, _sys, boot_disk
@@ -97,6 +97,33 @@ def _partition(name: str, start: int, length: int) -> str:
     return f"/dev/{node}"
 
 
+def _mounted() -> List[str]:
+    """Kernel names of everything that is mounted."""
+    with open("/proc/mounts") as f:
+        return [os.path.basename(os.path.realpath(line.split()[0])) for line in f if line.startswith("/dev/")]
+
+
+@contextlib.contextmanager
+def _usable(name: str, part: str) -> Iterator[str]:
+    """The device to mount for `part`. If a slow stick's partitions weren't there yet, the live system was started from the
+    stick as a whole. Linux then refuses to mount any of its partitions, but not a loop device on one."""
+    mounted = _mounted()
+    if name not in mounted:
+        yield part
+        return
+    if os.path.basename(part) in mounted or subprocess.run(["losetup", "-j", part], capture_output=True, text=True).stdout.strip():
+        raise NoStick("the stick's data partition is in use")
+    r = subprocess.run(["losetup", "-f", "--show", part], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise NoStick(f"losetup failed: {r.stderr.strip()[:200]}")
+    loop = r.stdout.strip()
+    try:
+        yield loop
+    finally:
+        os.sync()
+        _run("losetup", "-d", loop)
+
+
 @contextlib.contextmanager
 def opened(cmdline: str = "") -> Iterator[str]:
     """The data partition's folder, for as long as it's needed. It's closed
@@ -125,12 +152,23 @@ def opened(cmdline: str = "") -> Iterator[str]:
     elif fs.type != "ntfs":
         raise NoStick("the stick's data partition isn't readable")
     os.makedirs(MOUNT, exist_ok=True)
-    _run("ntfs-3g", "-o", "rw,nosuid,nodev,noexec", part, MOUNT)
-    try:
-        yield MOUNT
-    finally:
-        os.sync()
-        _run("umount", MOUNT)
+    with _usable(name, part) as dev:
+        _run("ntfs-3g", "-o", "rw,nosuid,nodev,noexec", dev, MOUNT)
+        try:
+            yield MOUNT
+        finally:
+            os.sync()
+            _run("umount", MOUNT)
+
+
+def position() -> Tuple[int, int]:
+    """(disk signature, start of the data partition in bytes): how Windows' boot manager finds the stick."""
+    with open(f"/dev/{boot_disk()}", "rb", buffering=0) as f:
+        mbr = f.read(512)
+    signature, start = struct.unpack_from("<I", mbr, 440)[0], struct.unpack_from("<I", mbr, 446 + 2 * 16 + 8)[0] * 512
+    if not signature or not start:
+        raise NoStick("Windows' boot manager couldn't find this stick")
+    return signature, start
 
 
 def save(data: Dict, cmdline: str = "") -> str:

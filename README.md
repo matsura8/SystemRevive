@@ -3,15 +3,18 @@
 An offline, AI-assisted USB recovery disk that diagnoses and repairs Windows and
 Linux boot failures and finds hardware faults. Free and open source (GPL-3.0-or-later).
 
-> **Status: Phase 3 (AI).** The ISO boots (UEFI with or without Secure Boot, and
+> **Status: Phase 4 (Windows repairs), fourth part.** The ISO boots (UEFI with or without Secure Boot, and
 > legacy BIOS), explains what is wrong and repairs most Linux boot faults, damaged
-> partition tables and file systems. It tries repairs on a copy first and can undo them.
-> **Most Windows boot faults are only diagnosed so far**; repairing them is Phase 4.
-> It also reports damaged Windows files and registry entries, trouble in the event logs, crashes
+> partition tables and file systems, and Windows' boot files, boot configuration and core program files.
+> It tries repairs on a copy first and can undo them. For what only Windows can repair, it starts the PC's own Windows
+> recovery system once, with `chkdsk`, DISM and `sfc`; what those change can't be undone.
+> Files that are lost on the PC, and a missing recovery system, can come from a Windows ISO that you copy to the stick.
+> It also reports damaged registry entries, trouble in the event logs, crashes
 > and signs of malware, but doesn't repair those. A small AI on the stick, offline, weighs
 > unclear cases and what you type; it never decides about a repair. With their key, BitLocker and LUKS
-> drives can be examined and, as an experiment, repaired. SystemRevive hasn't been tried on a complete
-> Windows installation, on failing hardware or on a real PC, so make a backup of anything you can't lose.
+> drives can be examined and, as an experiment, repaired. That includes BitLocker drives that the PC's security chip (TPM) unlocks. Repaired Windows was only started
+> in virtual machines, with two builds of Windows 11. SystemRevive hasn't been tried on failing hardware or on a real PC,
+> so make a backup of anything you can't lose.
 > See [docs/diagnosis.md](docs/diagnosis.md), [docs/repair.md](docs/repair.md),
 > [docs/malware.md](docs/malware.md), [docs/ai.md](docs/ai.md) and [PLAN.md](PLAN.md).
 

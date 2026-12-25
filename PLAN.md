@@ -43,7 +43,7 @@ Distribution: a hybrid ISO image (written to USB or burned to DVD) with signed c
 | AI role | **Advisor, not operator.** Deterministic collectors produce evidence, and the model ranks hypotheses and picks *playbooks by ID*. It never writes shell commands. | Safety, repeatability, and testability. |
 | Orchestrator | Python 3.13 (Debian-packaged), typed, single package `revive` | Mature bindings: hivex, python-evtx, minidump, pyudev, and the llama.cpp server API. |
 | UI | Text UI on the console (Python `curses`; Textual was dropped in Phase 1 to avoid a dependency) + headless/serial mode + optional LAN web view | Works with KMS failures, over serial, and for remote technicians. |
-| Windows-native repair | **Hand off to the target's own WinRE** with an injected one-shot script. Native Linux implementations cover the rest. | Legal (no MS redistribution) and handles BitLocker through TPM unlock in WinRE. |
+| Windows-native repair | **Hand off to the target's own WinRE** with an injected one-shot script. Native Linux implementations cover the rest. | Legal (no MS redistribution). Needs the recovery key on drives with BitLocker (§8.1). |
 | Image | Hybrid ISO. On first boot it adds a `REVIVE-DATA` NTFS partition for logs, backups, and optional extras. | One file to download. NTFS is readable by Windows, by Linux (ntfs-3g), and by Windows Boot Manager (needed for the WinRE hand-off in §8.1), and it holds files over 4 GB (Windows ISOs, disk images). |
 
 ---
@@ -270,12 +270,12 @@ Three tiers, tried in order of what's available:
 
 1. **Linux-native offline repair (always available).** Edit registry hives with `hivex`, read logs with `python-evtx`, parse minidumps, use `ntfs-3g` for file access, run an *offline bcdboot equivalent* (see below), and use `ms-sys` for MBR/VBR code.
 2. **WinRE hand-off (preferred for deep repairs).** Most Windows installs have `winre.wim` on a recovery partition.
-   - Copy it to REVIVE-DATA and use `wimlib` to inject `winpeshl.ini` + `revive.cmd`. (If bootmgr can't reach the USB partition on a given machine, fall back to placing the copy on the target's ESP or recovery partition when there is room.)
-   - Add a **one-time** BCD boot entry (ramdisk) on the target's ESP that points to this copy, and set `bootsequence`.
+   - Use `wimlib` to add `winpeshl.ini` + a script to it where it lies. Adding only appends to the file, so it can be put back exactly. *(Changed 2026-12-25: a copy on REVIVE-DATA was the plan, but UEFI firmware that goes straight to the internal disk doesn't switch on USB sticks, and Windows' boot manager then stops with 0xc000000e. The copy is only used when the recovery system lies on the damaged drive itself.)*
+   - Add a **one-time** BCD boot entry (ramdisk) on the target's ESP that points to it, and set `bootsequence`.
    - Reboot. WinRE runs the scripted repairs (`chkdsk /f /r`, `sfc /scannow /offbootdir /offwindir`, `DISM /image /cleanup-image /restorehealth` or `/revertpendingactions`, `bcdboot`, `bootrec`).
-   - It writes logs to REVIVE-DATA, sets the firmware `BootNext` back to the USB, and reboots. SystemRevive then verifies the result and removes the temporary BCD entry.
-   - **BitLocker:** WinRE started from the normal Windows boot chain is usually auto-unlocked by the TPM (PCR7 binding). That makes this path work even when Linux can't read the encrypted volume.
-3. **User-supplied Windows media (optional).** If WinRE is missing or broken, the user can put an official Windows ISO (free download from Microsoft) on REVIVE-DATA. Its `boot.wim` is used the same way, and its `install.wim` is used as a DISM repair source. We never redistribute it.
+   - It writes logs to REVIVE-DATA, removes the BCD entry, and reboots. The stick comes first in the firmware's order until SystemRevive has read the results and put the old order and the recovery image back.
+   - **BitLocker:** Windows unlocks the drive by itself only for an unchanged recovery image, whose checksum is stored in the drive ("Trusted WIM Boot"). With our script in it, the recovery key has to be typed. *(Corrected 2026-12-25; the plan had assumed that the TPM unlocks it.)*
+3. **User-supplied Windows media (optional).** If WinRE is missing or broken, the user can put an official Windows ISO (free download from Microsoft) on REVIVE-DATA. The recovery system in its `install.wim` is used the same way, and single files are taken from there. We never redistribute it. *(Changed 2026-12-25: DISM can't read an ISO from its recovery system, and copying `install.wim` would need another 7 GB on the stick. Taking the exact files that Windows' log names does the same, and their checksums can be checked against this PC's own catalogues.)*
 
 **Offline bcdboot (Linux implementation):** copy `\Windows\Boot\EFI\*` from the target's own Windows folder to `ESP\EFI\Microsoft\Boot\`. Build a BCD from the target's own `\Windows\System32\config\BCD-Template` with hivex, setting the device/osdevice elements to the partition and disk GUIDs (GPT) or signature and offset (MBR). Register the NVRAM entry with `efibootmgr`. This needs extensive VM testing across Windows builds before it is enabled by default (until then it's R3, confirm-only).
 
@@ -302,7 +302,7 @@ Three tiers, tried in order of what's available:
 1. Detect a BitLocker volume (`cryptsetup isBitlk`), protector types, and whether a TPM protector exists.
 2. **Before any change to the ESP, BCD, or boot order**, warn that BitLocker may ask for the recovery key on the next boot. Ask the user to confirm they have it (it can be found at aka.ms/recoverykey for Microsoft accounts).
 3. To read the volume from Linux: `cryptsetup bitlk open` with the recovery password typed by the user (fallback: `dislocker`). The key is held in RAM only, never logged or saved.
-4. With no key: limit Linux-side work to unencrypted partitions (ESP, recovery) and use the WinRE hand-off (TPM unlock).
+4. With no key: limit Linux-side work to unencrypted partitions (ESP, recovery). Windows' own Startup Repair, started unchanged, is the only way in then.
 
 ### 8.4 Linux playbooks
 
@@ -559,6 +559,29 @@ the malware scan was tried with the official signatures, but not with real malwa
 **Encrypted drives (2026-12-23).** BitLocker and LUKS drives can be unlocked with their key (part of §8.3), and since 2026-12-24 also
 repaired inside, as an experiment without a real PC. See [docs/diagnosis.md](docs/diagnosis.md) and [docs/repair.md](docs/repair.md).
 
+**Phase 4, first part (2026-12-25).** Boot files, BCD and Windows' program files are restored offline from the installed Windows
+itself. In the stand-in matrix 36 of 49 Windows faults are repaired (before: 14). A real Windows 11 (build 26200) in a virtual
+machine started again after all 16 faults in UEFI and all 11 in BIOS mode. See [docs/repair.md](docs/repair.md). Open: only that one
+version and no real PC, so rebuilding the BCD still asks first; user-supplied Windows media, and BitLocker with a TPM.
+
+**Phase 4, second part (2026-12-25).** The hand-off to Windows' own recovery system (§8.1) runs `chkdsk`, DISM and `sfc`, and takes back
+unfinished updates. On real Windows 11 guests it repaired a marked drive, a destroyed folder list and file table, damaged
+program files, and an update cut off by a power failure, in UEFI and mostly also in BIOS mode. The way there and back was tested with the real ISO.
+Also new: drives that Windows didn't close properly can be repaired, because the kernel's NTFS driver completes their journal first.
+See [docs/repair.md](docs/repair.md).
+
+**Phase 4, third part (2026-12-25).** A Windows ISO on the stick, or an installation stick, supplies files that the PC has no good copy
+of, and a recovery system if the PC's is missing or damaged. A file is taken only in the PC's exact version, and only if the PC's own lists
+or Windows' log confirm its checksum. The recovery system can't be checked like that, so the user is told to use only Microsoft's ISO. Tested with real Windows 11 guests and the matching ISO, and with an ISO that doesn't match; a second build
+(26300) was added to the tests. See [docs/repair.md](docs/repair.md). Open: other Windows versions, a real PC, damaged
+manifests in Windows' store, and one unexplained freeze of the recovery system in a virtual machine.
+
+**Phase 4, fourth part (2026-12-25).** Windows drives with BitLocker that the PC's TPM unlocks. After a repair Windows starts without the
+recovery key, except when the boot configuration has to name another partition; then it asks once. Windows' own tools run on such drives
+too: the 48-digit key crosses the restart in two halves, one on the PC and one on the stick, and both are deleted afterwards. A borrowed
+recovery system now goes to the PC's recovery partition when the Windows drive is damaged or encrypted. Tested with one real Windows 11 (build 26200) and a
+virtual TPM. See [docs/repair.md](docs/repair.md). Open: Secure Boot (PCR 7), TPM with a PIN, a real PC.
+
 *Finding:* UEFI firmware based on EDK II repairs a GPT with one good copy by itself at power-on. Phase 2 must read the
 table again right before repairing it.
 
@@ -571,7 +594,7 @@ table again right before repairing it.
 | Shim/CA rollover or SBAT revocation stops the USB from booting on some machines | High | Track Debian shim, CI on all CA variants, monthly releases, clear docs for enabling the 3rd-party CA |
 | The AI suggests a harmful fix | High | Closed playbook set, schema validation, policy gate, R3 never auto, verification + rollback, eval gate |
 | A repair makes things worse (data loss) | High | Read-only default, backups before every write, failing-disk "clone first" rule, dry run, undo |
-| BitLocker recovery prompt after boot changes | Medium | Mandatory key check before boot-chain writes. Prefer the WinRE hand-off. |
+| BitLocker recovery prompt after boot changes | Medium | Mandatory key check before boot-chain writes. |
 | Offline bcdboot breaks across Windows builds | Medium | Use WinRE `bcdboot` when available. Offline path behind confirmation until well tested. |
 | Windows test images can't be used in public CI | Medium | Self-hosted runner with evaluation media. Images are never published. |
 | Model too slow on old CPUs | Medium | Lite model, rules-only fallback, short outputs, model loading in parallel with scans |

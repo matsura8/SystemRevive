@@ -12,7 +12,7 @@ import time
 from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
-from revive import eventlog, minidump, winfiles
+from revive import eventlog, minidump, winfiles, winstore
 from revive.causes import STOP_CODES
 
 SYS32 = "Windows/System32"
@@ -118,6 +118,10 @@ FILTERS = {"{4d36e967-e325-11ce-bfc1-08002be10318}": ("disks", "critical"), "{71
            "{4d36e965-e325-11ce-bfc1-08002be10318}": ("CD and DVD drives", "warning")}
 
 
+# Windows can't open its own drive without these, though most of them aren't marked as essential.
+ALWAYS_NEEDED = ("disk", "partmgr", "volmgr", "mountmgr", "volume", "pci", "acpi", "fltmgr")
+
+
 def driver_file(hive, node, name: str) -> str:
     image = hive.get(node, "ImagePath")
     return local_path(image) if isinstance(image, str) and image else f"{SYS32}/drivers/{name}.sys"
@@ -134,11 +138,14 @@ def check_system_settings(scan, s, hive, control: int, services: int) -> None:
             continue
         rel = driver_file(hive, node, name)
         if rel and not root.exists(rel):
-            gone.append((name, rel, start == 0 and hive.get(node, "ErrorControl") == 3))
+            gone.append((name, rel, start == 0 and (hive.get(node, "ErrorControl") == 3 or name.lower() in ALWAYS_NEEDED)))
     if gone:
+        # For the repair: a driver that removed software left behind must not stand in the way of an essential one.
+        essential = [p for _, p, c in gone if c]
         scan.add("win.driver.file_missing", s.name, f"Missing: {', '.join(n for n, _, _ in gone[:6])}.",
                  [(f"SYSTEM registry, Services\\{n}", f"\\{p}".replace("/", "\\") + " doesn't exist" + (" (marked as essential)" if c else ""))
-                  for n, p, c in gone[:6]], 0.85, severity="critical" if any(c for _, _, c in gone) else "", volume=v)
+                  for n, p, c in gone[:6]], 0.85, severity="critical" if any(c for _, _, c in gone) else "",
+                 volume=v).about += essential or [p for _, p, _ in gone]
 
     classes = {k.lower(): n for k, n in hive.children(hive.node(*control, "Class") or 0).items()} if hive.node(*control, "Class") else {}
     for guid, (what, severity) in FILTERS.items():
@@ -381,12 +388,49 @@ def check_program_files(scan, s, start_drivers: List[str]) -> None:
         scan.add("win.system_files.damaged", s.name,
                  f"{len(bad)} damaged file{'s' if len(bad) > 1 else ''}: {', '.join(f'{name(p)} ({why})' for p, why in show[:5])}"
                  + (" and others." if len(bad) > 5 else "."),
-                 [("\\" + p.replace("/", "\\"), why) for p, why in show[:12]], 0.9, volume=s.volume, severity="critical" if worst else "")
+                 [("\\" + p.replace("/", "\\"), why) for p, why in show[:12]], 0.9, volume=s.volume,
+                 severity="critical" if worst else "").about += [p for p, _ in show]
     if checked + closed < len(todo):
         scan.notes.append(f"{checked} of {len(todo)} Windows program files were checked for damage, those needed for starting first. "
                           "Press C to check all of them.")
     elif closed:
         scan.notes.append(f"{closed} of {len(todo)} Windows program files couldn't be checked, because Windows stored them compressed.")
+
+
+def check_again(scan, s) -> None:
+    """On the trial copy: what's left of the damaged files found before."""
+    for f in scan.inherited:
+        if f.volume != s.volume.name:
+            continue
+        left = [p for p in f.about if winfiles.damage(s.root.read(p, winfiles.MAX_FILE) or b"")]
+        if left == f.about:
+            scan.findings.append(f)
+        elif left:
+            scan.add(f.id, f.target, f"{len(left)} damaged file{'s' if len(left) > 1 else ''} left: "
+                     f"{', '.join(p.rsplit('/', 1)[-1] for p in left[:5])}.",
+                     [("\\" + p.replace("/", "\\"), "still damaged") for p in left[:12]], f.confidence, volume=s.volume,
+                     severity="critical" if any(p.lower().rsplit("/", 1)[-1] in NEEDED for p in left) else "warning").about += left
+
+
+def check_store(scan, s) -> None:
+    """Files that Windows' own tools couldn't repair, going by their logs: here, or on the stick after a hand-off. Are they still damaged?"""
+    size = s.root.size("Windows/Logs/CBS/CBS.log") or 0
+    text = (s.root.read("Windows/Logs/CBS/CBS.log", 8 << 20, max(0, size - (8 << 20))) or b"").decode("utf-8", "replace")
+    named = winstore.lost_files(text)
+    if s.volume.part and s.volume.disk:
+        from revive.handoff import volume_id
+        try:
+            named.update(scan.reported.get(volume_id(s.volume)) or {})
+        except ValueError:                               # a disk without an ID
+            pass
+    left = {p: sums for p, sums in named.items() if winstore.still_lost(s.root, p, sums)}
+    if not left:
+        return
+    scan.lost_in_store[s.volume.name] = left
+    names = list(dict.fromkeys(p.rsplit("/", 1)[-1] for p in left))
+    f = scan.add("win.component_store.damaged", s.name, f"{len(left)} file{'s' if len(left) > 1 else ''}: {', '.join(names[:5])}"
+                 + (" and others." if len(names) > 5 else "."), [("Log of Windows' own check", "\n".join(list(left)[:10]))], 0.9, volume=s.volume)
+    f.about += [f"{winstore.STORE}/{p}" for p in left]
 
 
 def check_servicing_log(scan, s) -> None:
@@ -396,7 +440,7 @@ def check_servicing_log(scan, s) -> None:
         return
     size = s.root.size("Windows/Logs/CBS/CBS.log") or 0
     text = (s.root.read("Windows/Logs/CBS/CBS.log", 8 << 20, max(0, size - (8 << 20))) or b"").decode("utf-8", "replace")
-    broken = re.findall(r"\[SR\] Cannot repair member file[^\"\[]*(?:\[l:\d+[^\]]*\])?\"([^\"]+)\"", text)
+    broken = re.findall(r"\[SR\] Cannot repair member file[^\"'\[]*(?:\[l:\d+[^\]]*\])?[\"']([^\"']+)[\"']", text)
     verified = text.rfind("[SR] Verify complete")
     if broken and text.rfind("[SR] Cannot repair member file") > verified - 200000:
         names = list(dict.fromkeys(broken))
@@ -404,7 +448,7 @@ def check_servicing_log(scan, s) -> None:
                  [("CBS.log (sfc)", "\n".join(names[:10]))], 0.75, volume=s.volume)
     lines = [l for l in text.splitlines() if re.search(r"CBS_E_STORE_CORRUPTION|ERROR_SXS_COMPONENT_STORE_CORRUPT|0x80073712|0x800f081f", l)
              and ", Error" in l]
-    if lines:
+    if lines and not winstore.lost_files(text):          # else check_store has looked at the files themselves
         scan.add("win.component_store.damaged", s.name, "", [("CBS.log", "\n".join(l[:220] for l in lines[-4:]))], 0.65, volume=s.volume)
 
 
@@ -628,13 +672,13 @@ def check(scan, s, soft, system, control: Optional[Tuple[str, ...]], services: O
 
     steps = [("registry files", lambda: check_hives(scan, s)), ("hosts file", lambda: check_hosts(scan, s)),
              ("event logs", lambda: check_events(scan, s)), ("crash records", lambda: check_crashes(scan, s)),
-             ("servicing log", lambda: check_servicing_log(scan, s))]
+             ("servicing log", lambda: check_servicing_log(scan, s)), ("file store", lambda: check_store(scan, s))]
     if system and services:
         steps += [("startup drivers", boot_drivers), ("system settings", lambda: check_system_settings(scan, s, system, control, services))]
     if soft:
         steps.append(("program settings", lambda: check_software_settings(scan, s, soft)))
-    if scan.storage.overlay:                                 # repairs don't touch these files
-        scan.findings += [f for f in scan.inherited if f.volume == s.volume.name]
+    if scan.storage.overlay:                                 # a repair touches only files known to be damaged
+        steps.append(("program files", lambda: check_again(scan, s)))
     else:
         steps.append(("program files", lambda: check_program_files(scan, s, [d for d in drivers if d])))
     for what, step in steps:

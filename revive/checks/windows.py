@@ -7,7 +7,7 @@ import struct
 import uuid
 from typing import Dict, List, Optional, Tuple
 
-from revive import ptable
+from revive import ptable, winfiles
 from revive.checks import winclues
 from revive.checks.filesystems import check_space
 from revive.scan import System
@@ -181,6 +181,7 @@ def _check_registry(scan, s):
                 name = name.replace("Windows 10", "Windows 11")   # Microsoft never updated this value
             s.name = " ".join(x for x in (name, soft.get(cv, "DisplayVersion")) if x)
         s.facts["build"] = build
+        s.facts["edition"], s.facts["update"] = soft.get(cv, "EditionID"), soft.get(cv, "UBR")
 
     system, problem = open_hive(root, f"{SYS32}/config/SYSTEM")
     if problem:
@@ -242,7 +243,7 @@ def _check_files(scan, s) -> None:
         text = "; ".join(x for x in (f"missing: {', '.join(gone)}" if gone else "",
                                      f"empty: {', '.join(empty)}" if empty else "") if x)
         scan.add("win.system_files.missing", s.name, text[0].upper() + text[1:] + ".",
-                 [("\\Windows\\System32", text)], 0.95, volume=s.volume)
+                 [("\\Windows\\System32", text)], 0.95, volume=s.volume).about += [f"{SYS32}/{n}" for n in gone + empty]
 
 
 def _check_boot(scan, s, disk, uefi, several: bool) -> None:
@@ -265,9 +266,14 @@ def _check_boot(scan, s, disk, uefi, several: bool) -> None:
     def dos(path: str) -> str:
         return f"{boot.name}:\\" + path.replace("/", "\\")
 
-    if not boot.root.exists(manager) or boot.root.size(manager) == 0:
+    size = boot.root.size(manager)
+    if not size:
         scan.add("win.bootmgr.missing", name, f"{dos(manager)} doesn't exist or is empty.",
                  [(dos(manager), "missing or empty")], 0.95, volume=boot)
+    elif uefi and size < winfiles.MAX_FILE:
+        problem = winfiles.damage(boot.root.read(manager, size + 1) or b"")
+        if problem:
+            scan.add("win.bootmgr.missing", name, f"{dos(manager)} {problem}.", [(dos(manager), problem)], 0.95, volume=boot)
     hive, problem = open_hive(boot.root, store)
     if problem == "is missing":
         scan.add("win.bcd.missing", name, f"{dos(store)} doesn't exist.", [(dos(store), "missing")], 0.97, volume=boot)
@@ -296,7 +302,8 @@ def _check_boot(scan, s, disk, uefi, several: bool) -> None:
     path = entry["path"] if isinstance(entry["path"], str) else ""
     if home and home.root and path and (not home.root.exists(path) or home.root.size(path) == 0):
         scan.add("win.loader.missing", name, f"{path} doesn't exist or is empty.",
-                 [(dos(store), f"path: {path}"), (home.name + ":" + path, "missing or empty")], 0.95, volume=home)
+                 [(dos(store), f"path: {path}"), (home.name + ":" + path, "missing or empty")], 0.95,
+                 volume=home).about.append(path.replace("\\", "/").strip("/"))
 
 
 def _find_partition(scan, part: str, disk: str):

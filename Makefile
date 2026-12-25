@@ -9,7 +9,7 @@ DEV_IMAGE   := systemrevive-dev
 FIXTURES    := systemrevive-fixtures
 KVM := $(shell [ -w /dev/kvm ] && echo --device /dev/kvm)
 
-.PHONY: iso images ai test-ai test-unit test-vm test clean-cache guests test-faults test-repairs broken-guests test-stops-boot
+.PHONY: iso images ai test-ai test-unit test-vm test clean-cache guests test-faults test-repairs test-windows-tools broken-guests test-stops-boot
 
 images:
 	$(DOCKER) build -t $(BUILD_IMAGE) -f build/Containerfile build
@@ -65,8 +65,16 @@ test-repairs:
 	$(DOCKER) run --rm -v $(FIXTURES):/fixtures debian:trixie-slim test -f /fixtures/bios.raw || $(MAKE) guests
 	$(DEV) bash scripts/repairs.sh
 	$(DEV) env TESTS=tests/faults/test_repair_safety.py bash scripts/repairs.sh
+	$(DEV) env JOBS=1 TESTS=tests/faults/test_stick.py bash scripts/repairs.sh
+	$(DEV) env TESTS=tests/faults/test_handoff.py bash scripts/repairs.sh
+	$(DEV) env TESTS=tests/faults/test_media.py bash scripts/repairs.sh
 	$(DOCKER) run --rm $(KVM) -v "$(CURDIR)":/src -v $(FIXTURES):/fixtures -w /src $(TEST_IMAGE) \
 	  python3 -m pytest -q -n $(JOBS) tests/faults/test_repaired_boots.py
+
+# Windows' own repair tools on real, damaged guests. Needs the disks from tests/faults/make-windows.sh (docs/repair.md).
+WINTOOLS := uefi:files uefi:index bios:files bios:index
+test-windows-tools:
+	sh scripts/wintools.sh $(WINTOOLS)
 
 # About 20 GB in the Docker volume; also enables the fault tests in test-vm.
 broken-guests:

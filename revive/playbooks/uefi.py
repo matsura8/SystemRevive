@@ -43,28 +43,36 @@ def _programs(root: Root) -> List[str]:
 
 
 def _format(ctx: Context, v: Volume) -> str:
-    """Nothing on it can be saved: make it new and let the system fill it."""
-    from revive.checks.linux import _fstab
+    """Nothing on it can be saved: make it new and let the systems fill it."""
     from revive.playbooks.linux import install_grub
-    if ctx.windows_here():
-        raise Cannot("It has to be made new, but this version can't put the Windows boot files back on it yet.")
     linux = [s for s in ctx.scan.systems if s.kind == "linux" and s.needs_uefi and s.disk and s.disk.name == v.disk.name]
-    if len(linux) != 1:
+    windows = ctx.windows_here(v.disk.name)
+    if len(linux) != 1 and not (windows and not linux):
         raise Cannot("It has to be made new, but it isn't clear which system should fill it.")
+    serial = _old_id(ctx, linux[0]) if linux else ""
+    ctx.run("mkfs.fat", "-F", "32", "-n", "SYSTEM" if windows else "ESP", *(("-i", serial) if serial else ()), v.dev, what="Formatting")
+    from revive.fsprobe import probe
+    v.fs = probe(v.dev)
+    ctx.did(f"Nothing on {v.name} could be saved, so it was formatted again" + (" with its old ID." if serial else "."))
+    if windows:
+        from revive.playbooks.winboot import rebuild
+        rebuild(ctx, v)
+    return install_grub(ctx, linux[0]) if linux else ""
+
+
+def _old_id(ctx: Context, linux) -> str:
+    """The ID the partition had, from the Linux system's own list of drives."""
+    from revive.checks.linux import _fstab
     serial = ""
-    with ctx.mounted(ctx.volume(linux[0].volume.name), write=False,
-                     subvol="" if linux[0].root.path == linux[0].btrfs_top else os.path.basename(linux[0].root.path)) as root:
+    with ctx.mounted(ctx.volume(linux.volume.name), write=False,
+                     subvol="" if linux.root.path == linux.btrfs_top else os.path.basename(linux.root.path)) as root:
         for _, (spec, where, *_rest) in _fstab(root):
             m = re.fullmatch(r"UUID=\"?([0-9A-Fa-f]{4})-([0-9A-Fa-f]{4})\"?", spec)
             if m and where in ("/boot/efi", "/efi", "/boot"):
                 serial = (m.group(1) + m.group(2)).upper()
                 if where == "/boot":
                     raise Cannot("The lost partition also held the Linux kernel.")
-    ctx.run("mkfs.fat", "-F", "32", "-n", "ESP", *(("-i", serial) if serial else ()), v.dev, what="Formatting")
-    from revive.fsprobe import probe
-    v.fs = probe(v.dev)
-    ctx.did(f"Nothing on {v.name} could be saved, so it was formatted again" + (" with its old ID." if serial else "."))
-    return install_grub(ctx, linux[0])
+    return serial
 
 
 @playbook("uefi.esp.create", "Bring the EFI system partition back", 3, boot_chain=True,
@@ -128,10 +136,49 @@ def fix_entry(ctx, f):
     return f"The entry {f.target} is removed from the firmware's list."
 
 
+def _start_next(disk: str, part: str, partuuid: str) -> List[str]:
+    """Windows' boot manager on this partition comes next, once. After that the stick comes first, until undo puts the old
+    order back. Returns problems."""
+    from revive.checks.boot import ENTRY
+
+    def ask(*argv: str) -> str:
+        r = subprocess.run(["efibootmgr", *argv], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        if r.returncode:
+            raise OSError((r.stderr or r.stdout).strip()[:200])
+        return r.stdout
+
+    def entry(text: str) -> str:
+        return next((m.group(1) for m in ENTRY.finditer(text) if m.group(5).lower() == partuuid
+                     and m.group(6).lower().replace("\\", "/").strip("/") == BOOTMGR.lower()), "")
+    try:
+        now = ask("-v")
+        number = entry(now)
+        if not number:
+            ask("-q", "-c", "-d", f"/dev/{disk}", "-p", part, "-L", "Windows Boot Manager", "-l", "\\" + BOOTMGR.replace("/", "\\"))
+            now = ask("-v")
+            number = entry(now)
+        if not number:
+            return ["there is no entry for Windows"]
+        ask("-q", "-n", number)
+    except OSError as exc:
+        return [str(exc)]
+    me, order = (re.search(rf"^{k}: (\S+)", now, re.M) for k in ("BootCurrent", "BootOrder"))
+    if me and order:
+        rest = [n for n in order.group(1).split(",") if n != me.group(1)]
+        try:
+            ask("-q", "-o", ",".join([me.group(1)] + rest))
+        except OSError:
+            pass                                   # then the PC starts Windows afterwards, not the stick
+    return []
+
+
 def change_entries(actions: List[Tuple[str, ...]]) -> str:
     """Runs after the disks were written. Returns a problem, or ""."""
     problems = []
     for action in actions:
+        if action[0] == "start":
+            problems += _start_next(*action[1:])
+            continue
         if action[0] == "create":
             _, disk, part, label, loader = action
             cmd = ["efibootmgr", "-q", "-c", "-d", f"/dev/{disk}", "-p", part, "-L", label, "-l", loader]

@@ -44,6 +44,12 @@ if ($Faults -or $Repairs) {
         if ($LASTEXITCODE) { throw 'repair matrix failed' }
         docker @dev env TESTS=tests/faults/test_repair_safety.py bash scripts/repairs.sh
         if ($LASTEXITCODE) { throw 'repair safety tests failed' }
+        docker @dev env JOBS=1 TESTS=tests/faults/test_stick.py bash scripts/repairs.sh
+        if ($LASTEXITCODE) { throw 'the tests of the stick''s data partition failed' }
+        docker @dev env TESTS=tests/faults/test_handoff.py bash scripts/repairs.sh
+        if ($LASTEXITCODE) { throw 'the tests of the hand-off to Windows'' own tools failed' }
+        docker @dev env TESTS=tests/faults/test_media.py bash scripts/repairs.sh
+        if ($LASTEXITCODE) { throw 'the tests with a Windows ISO failed' }
         docker run --rm --device /dev/kvm -v "${repo}:/src" -v systemrevive-fixtures:/fixtures -w /src systemrevive-test `
             python3 -m pytest -q -n $Jobs tests/faults/test_repaired_boots.py
         if ($LASTEXITCODE) { throw 'a repaired guest did not start' }

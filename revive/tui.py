@@ -11,6 +11,7 @@ from revive.report import WORDS, ai_text, hints, repair_text, verdict
 UNLOCK_KEY = "K unlock  "
 KEYS = "Enter open  T tell  C check all  R again  S shell  B restart  P off"
 REPAIR_KEYS = "F repair  U undo  "
+WINDOWS_KEY = "W Windows' tools  "
 
 
 def lines_for(f: Dict, width: int) -> List[Tuple[str, bool]]:
@@ -66,7 +67,7 @@ def _screen(win, data: Dict, saved: str, repairs: bool) -> str:
         head = head[:max(h - 10, 1)]
         for i, line in enumerate(head):
             _put(win, 2 + i, 1, line, curses.A_BOLD)
-        keys = (REPAIR_KEYS if repairs else "") + (UNLOCK_KEY if data.get("locked") else "") + KEYS
+        keys = (REPAIR_KEYS + (WINDOWS_KEY if data.get("windows_tools") else "") if repairs else "") + (UNLOCK_KEY if data.get("locked") else "") + KEYS
         bar = ["Up/Down scroll   Esc or Q back"] if detail else textwrap.wrap(keys.replace(" ", "\0").replace("\0\0", "  "), max(w - 3, 20))
         bar = [b.replace("\0", " ") for b in bar]
         top, room = 3 + len(head), h - 5 - len(head) - len(bar)
@@ -108,6 +109,8 @@ def _screen(win, data: Dict, saved: str, repairs: bool) -> str:
             return "repair"
         elif key in (ord("u"), ord("U")) and repairs:
             return "undo"
+        elif key in (ord("w"), ord("W")) and repairs and data.get("windows_tools"):
+            return "windows"
         elif key in (ord("k"), ord("K")) and data.get("locked"):
             return "unlock"
         elif key in (ord("t"), ord("T")):
@@ -125,13 +128,13 @@ def _screen(win, data: Dict, saved: str, repairs: bool) -> str:
 
 
 def show(data: Dict, saved: str = "", repairs: bool = False) -> str:
-    """Returns rescan | everything | unlock | repair | undo | tell | shell | reboot | poweroff."""
+    """Returns rescan | everything | unlock | repair | undo | windows | tell | shell | reboot | poweroff."""
     import os
     os.environ.setdefault("ESCDELAY", "50")
     return curses.wrapper(_screen, data, saved, repairs)
 
 
-def _ask(win, title: str, lines: List[str], word: str, seconds: int) -> bool:
+def _ask(win, title: str, lines: List[str], word: str, seconds: int, what: str, yes: str) -> bool:
     end, typed, scroll = time.monotonic() + seconds, "", 0
     win.timeout(250 if seconds else -1)
     while True:
@@ -146,11 +149,11 @@ def _ask(win, title: str, lines: List[str], word: str, seconds: int) -> bool:
             _put(win, h - 3, 1, "Up/Down: more text", curses.A_DIM)
         left = int(end - time.monotonic()) + 1
         if seconds:
-            text = f"Writing starts in {max(left, 0)} seconds. Press any key to stop it."
+            text = f"{what} in {max(left, 0)} seconds. Press any key to stop it."
         elif word:
-            text = f"Type {word} and press Enter to write this to the disk. Esc: don't.   > {typed}"
+            text = f"Type {word} and press Enter to {yes}. Esc: don't.   > {typed}"
         else:
-            text = "Y: write this to the disk   N: don't"
+            text = f"Y: {yes}   N: don't"
         _put(win, h - 1, 1, text, curses.A_REVERSE)
         win.refresh()
         key = win.getch()
@@ -180,12 +183,13 @@ def _ask(win, title: str, lines: List[str], word: str, seconds: int) -> bool:
             typed = (typed + chr(key))[-12:]
 
 
-def ask(title: str, lines: List[str], word: str = "", seconds: int = 0) -> bool:
+def ask(title: str, lines: List[str], word: str = "", seconds: int = 0, what: str = "Writing starts",
+        yes: str = "write this to the disk") -> bool:
     """Show what would be written. With `seconds`, silence means yes and any key no;
     otherwise the user must press Y, or type `word`."""
     import os
     os.environ.setdefault("ESCDELAY", "50")
-    return curses.wrapper(_ask, title, lines, word, seconds)
+    return curses.wrapper(_ask, title, lines, word, seconds, what, yes)
 
 
 def _tell(win, title: str, lines: List[str], secret: bool = False) -> str:

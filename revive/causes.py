@@ -33,9 +33,9 @@ def _c(id: str, severity: str, title: str, why: str, advice: str, repair: str = 
     CAUSES[id] = Cause(id, severity, title, why, advice, repair, symptoms)
 
 
-def _found(id: str, severity: str, title: str, why: str, advice: str) -> None:
-    """A cause only the checks can name, not the AI. There's no automatic repair for it."""
-    CAUSES[id] = Cause(id, severity, title, why, advice, for_ai=False)
+def _found(id: str, severity: str, title: str, why: str, advice: str, repair: str = "") -> None:
+    """A cause only the checks can name, not the AI."""
+    CAUSES[id] = Cause(id, severity, title, why, advice, repair, for_ai=False)
 
 
 # --- hardware -------------------------------------------------------------------
@@ -277,12 +277,12 @@ SFC = ("In the Windows recovery menu, open the command prompt and run: sfc /scan
 _found("win.system_files.damaged", "warning", "Windows program files are damaged",
        "Files that belong to Windows no longer match the checksum or signature they were shipped with, or aren't programs any more. "
        "That comes from a failing disk, bad memory, a crash while writing, or malware.",
-       "Check the disk's health first. " + SFC)
+       "Check the disk's health first. " + SFC, "win.sfc")
 _found("win.driver.file_missing", "warning", "A driver Windows loads at startup is gone",
        "The registry tells Windows to load this driver, but its file doesn't exist. If the driver is marked as essential, Windows "
        "won't start without it.",
        "If a program was just removed (often security or backup software), the driver was probably left behind by it. Go back to a "
-       "restore point from before that.")
+       "restore point from before that.", "win.sfc")
 _found("win.driver.filter_broken", "critical", "A device driver chain in Windows is broken",
        "Windows is told to load an extra driver for a whole kind of device, and that driver doesn't exist. Then no device of that "
        "kind works. For disks, Windows can't start at all.",
@@ -321,7 +321,8 @@ _found("win.update.failed", "warning", "Windows updates keep failing",
        "Look up the error code with T, and make sure there's enough free space.")
 _found("win.component_store.damaged", "warning", "Windows' own repair files are damaged",
        "Windows keeps a store of its files to repair itself and install updates. Its log says that this store is damaged.",
-       "In Windows, run: DISM /Online /Cleanup-Image /RestoreHealth. If Windows doesn't start, reinstall it with \"Keep my files\".")
+       "In Windows, run: DISM /Online /Cleanup-Image /RestoreHealth. SystemRevive can take the files from a Windows ISO on this stick, or from a "
+       "Windows installation stick.", "win.store.restore")
 _found("win.driver.crashing", "warning", "A driver is crashing Windows",
        "The crash records point to one driver, a piece of software for a device or a program.",
        "Update that driver from the device maker's website, or go back to the previous version in Device Manager. If Windows doesn't "

@@ -35,6 +35,11 @@ label revive-shell
 	initrd @INITRD@
 	append @APPEND_LIVE@ revive.mode=shell
 
-label localboot
+label internal
 	menu label ^Boot the first internal disk
+	com32 chain.c32
+	append hd1 swap
+
+label localboot
+	menu label Boot the internal disk (when started from a ^DVD)
 	localboot 0x80

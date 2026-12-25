@@ -47,6 +47,7 @@ def test_reading_what_a_drive_wants():
     assert (c.id, c.label) == ("f51df622-f653-4c35-b834-06f89cc960ea", "MYPC Windows 12/23/2026")
     assert c.key_ids == ["35310DFC-E176-4D69-B760-68B5A21E16C1"] and c.password and not c.free
     assert parse_dump(DUMP % "clear key").free and not parse_dump(DUMP % "TPM").password
+    assert parse_dump(DUMP % "TPM").tpm and parse_dump(DUMP % "TPM and PIN").tpm and not c.tpm
     assert parse_dump("").key_ids == []
 
 

@@ -46,6 +46,8 @@ Reports go to `REVIVE-DATA/reports/<date>/`. From a DVD, in `toram` mode, or wit
    kernel shows nothing when a table is damaged. `fsprobe.py` recognises file systems and
    finds backup headers.
 2. The modules in `revive/checks/` compare what a system needs to start with what is there.
+   Only Windows can check an NTFS drive completely. SystemRevive notices one that can't be opened, is marked for checking,
+   or has an unreadable folder among the most important ones.
 3. `scan.py` ranks the findings. A failing disk comes before the damage it causes, and a
    damaged partition before the "drive not found" errors it leads to.
 
@@ -59,26 +61,27 @@ examines everything again, this time with the drive's contents.
 
 - **BitLocker:** the 48-digit recovery key, or the drive's password if it has one. The screen shows the ID of the
   key that fits, and names the block with a typing mistake. A Windows password or PIN doesn't work, and the PC's
-  security chip (TPM) can't help: it releases the key only to Windows' own startup.
+  security chip (TPM) can't help: it releases the key only to Windows' own startup. If the drive has a TPM key, the screen says so.
 - **LUKS:** the passphrase, also with LVM inside. The keyboard layout is US English.
 - **Paused BitLocker protection:** Windows then leaves the key readable on the drive, so it's opened without asking.
 
 Everything is opened for reading only, and only if the kernel confirms that it refuses writes. The key goes to
-`cryptsetup` through a pipe and stays in memory until the PC is turned off or the shell is opened. It isn't in the
+`cryptsetup` through a pipe and stays in memory until the PC is turned off or the shell is opened. Only [W](repair.md#windows-own-tools-and-bitlocker)
+passes it on, and says so first. It isn't in the
 report, the list of commands, the serial output or the AI's text. **The report itself isn't encrypted**: names of
 files and log lines from the drive are saved on the stick.
 
 [Repairs](repair.md#encrypted-drives) inside an unlocked drive are possible too, after you agree to them.
 
 Tested with small disks that Windows 11's own BitLocker encrypted (XTS-AES 128 and AES-CBC 128, recovery key,
-password, paused protection), and with LUKS 1 and 2 made by `cryptsetup`. Not tested: drives of a real PC,
+password, paused protection), a whole Windows 11 that a virtual TPM unlocks, and with LUKS 1 and 2 made by `cryptsetup`. Not tested: drives of a real PC,
 256-bit keys, BitLocker To Go sticks, drives that are only partly encrypted (these are refused), smart cards,
 key files, and the Elephant diffuser of Windows 7.
 
 ## Windows beyond starting up
 
-`revive/checks/winclues.py` looks for trouble in a Windows that may well start. It only reports; none of
-these findings starts a repair.
+`revive/checks/winclues.py` looks for trouble in a Windows that may well start. It mostly only reports;
+damaged and missing program files can be [repaired](repair.md#windows-program-files).
 
 | What | How |
 |---|---|
@@ -136,8 +139,8 @@ Limits of the evidence:
 - **Windows** disks have real partition tables, FAT, NTFS and registry files, but
   empty programs instead of Windows' own, because Windows can't be redistributed.
   The boot configuration parser was checked by hand against files made by `bcdedit`
-  (GPT and MBR), and the event log reader against a real log. No complete Windows
-  installation has been diagnosed yet.
+  (GPT and MBR), and the event log reader against a real log. In addition, 16 faults were made in a complete
+  Windows 11 in a virtual machine; see [repair.md](repair.md#a-real-windows).
 - **Hardware** rules (disk health, memory errors, heat, clock, battery) have unit tests
   with made-up values only. Virtual machines can't produce these faults.
 - RAID and encrypted Linux systems have no complete test.

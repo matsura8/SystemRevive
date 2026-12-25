@@ -35,6 +35,14 @@ class Cannot(Exception):
     """A playbook can't fix this here; the text says why, for the user."""
 
 
+UNCLEAN = ("Windows didn't close {} properly, and its last changes can't be completed here. Start Windows once and shut it down, "
+           "if it still can.")
+
+
+class Unclean(Cannot):
+    """An NTFS drive with unfinished changes in its journal."""
+
+
 @dataclass(frozen=True)
 class Playbook:
     id: str
@@ -56,7 +64,7 @@ def playbook(id: str, title: str, risk: int, boot_chain: bool = False, reveals: 
 
 
 def _load() -> None:
-    from revive.playbooks import disk, filesystems, linux, uefi, windows  # noqa: F401
+    from revive.playbooks import disk, filesystems, linux, uefi, winboot, windows  # noqa: F401
 
 
 @dataclass
@@ -77,8 +85,9 @@ class Step:
 class Context:
     """What a playbook may use. Everything here refers to the trial copy."""
 
-    def __init__(self, overlay: Overlay, scan: Scan, step: Step):
+    def __init__(self, overlay: Overlay, scan: Scan, step: Step, media: str = ""):
         self.overlay, self.scan, self.step = overlay, scan, step
+        self.media = media                              # folder that may hold a Windows ISO
         self.run_tool = RepairRunner(overlay.devices)
         names = {v.crypt.id: v.crypt.mapper for v in scan.unlocked() if v.crypt.mapper}
         self.storage = Storage(self.run_tool, overlay=overlay, writable=True, keys=scan.keys, names=names)
@@ -125,6 +134,14 @@ class Context:
         if not r.ok:
             raise Cannot(f"{what} failed: {clean(r.err, 200)}")
 
+    def ntfs(self, opts: str, dev: str, where: str) -> Result:
+        for wait in (0.5,) * 40 + (0,):              # it needs the drive for itself
+            r = self.run_tool.run("ntfs-3g", "-o", opts, dev, where, timeout=900)
+            if r.ok or not wait or "busy" not in r.err:
+                break
+            time.sleep(wait)
+        return r
+
     # -- disks and volumes --
 
     def disk(self, name: str) -> Disk:
@@ -133,10 +150,27 @@ class Context:
             raise Cannot("The disk isn't available for repairs.")
         return d
 
+    def open(self) -> None:
+        """Find what is on the trial copy. If a drive that was open for the diagnosis isn't there now, something may
+        only have been in the way for a moment: try once more."""
+        self.storage.discover()
+        if self._not_open():
+            self.storage.close()
+            time.sleep(3)
+            self.storage.discover()
+
+    def _not_open(self) -> List[str]:
+        """Encrypted and LVM volumes that the diagnosis could open, and this can't."""
+        here = {v.name for v in self.storage.volumes if not v.crypt or v.crypt.opened}
+        return [v.name for v in self.scan.storage.volumes if (v.under or v.aliases) and v.name not in here
+                and not any(c.free for c in v.under)]
+
     def volume(self, name: str) -> Volume:
         v = next((v for v in self.storage.volumes if v.name == name), None)
         if not v or v.crypt and not v.crypt.opened and any(x.name == name for x in self.scan.unlocked()):
-            raise Cannot("The partition can't be opened for repairs.")
+            why = next((x.crypt.problem for x in self.storage.volumes if x.crypt and x.crypt.problem and not x.crypt.opened), "") \
+                or (clean(self.storage.notes[-1], 200) if self.storage.notes else "")
+            raise Cannot("The partition can't be opened for repairs" + (f": {why.rstrip('.')}." if why else "."))
         return v
 
     def changing(self, dev: str) -> None:
@@ -181,7 +215,12 @@ class Context:
                 self.needs_ok("Windows is hibernated or used Fast Startup. Its saved session will be discarded: "
                               "unsaved work in programs that were open is lost.")
                 opts += ",remove_hiberfile"
-            self.run("ntfs-3g", "-o", ("rw," if write else "ro,") + opts, v.dev, where, what="Opening the Windows drive")
+            if write:
+                self._writable(v, opts, where)
+            else:
+                r = self.ntfs("ro," + opts, v.dev, where)
+                if not r.ok:
+                    raise Cannot(f"Opening the Windows drive failed: {clean(r.err, 200)}")
         else:
             extra = {"xfs": ",nouuid"}.get(v.fs.type, "") + (f",subvol={subvol}" if subvol else "")
             self.mount(v.fs.type, ("rw," if write else "ro,") + opts + extra, v.dev, where, f"Opening {v.name}")
@@ -190,6 +229,27 @@ class Context:
         finally:
             if not self.run_tool.run("umount", where).ok:
                 self.run_tool.run("umount", "-l", where)
+
+    def _writable(self, v: Volume, opts: str, where: str) -> None:
+        """Open an NTFS drive for writing. After a crash its journal holds changes that aren't finished; ntfs-3g then opens it
+        read-only or not at all. The kernel's own driver can finish them, as Windows would. ("force": it also takes a drive that
+        is marked for checking.)"""
+        for first in (True, False):
+            r = self.ntfs("rw," + opts, v.dev, where)
+            if r.ok and not os.statvfs(where).f_flag & os.ST_RDONLY:
+                return
+            if r.ok:
+                self.run_tool.run("umount", where)
+            if "unclean" not in r.err and not r.ok:
+                raise Cannot(f"Opening the Windows drive failed: {clean(r.err, 200)}")
+            if first:
+                try:
+                    self.mount("ntfs3", "rw,force,nosuid,nodev,noexec", v.dev, where, f"Completing the last changes on {v.name}")
+                except Cannot:
+                    break
+                self.run("umount", where, what=f"Closing {v.name}")
+                self.did(f"Windows hadn't closed {v.name} properly. The changes it hadn't finished were completed from the drive's journal.")
+        raise Unclean(UNCLEAN.format(v.name))
 
     def linux(self, f: Finding) -> System:
         """The installed Linux a finding is about."""
@@ -236,21 +296,33 @@ def Root_hibernated(ctx: Context, v: Volume) -> bool:
 
 # --- which findings, in which order ------------------------------------------------
 
+WINDOWS_TOOLS = ("fs.ntfs.check", "win.update.revert")       # done by handoff.py, never as part of other repairs
+PRESS_W = "Only Windows' own tools can do this. Press W in the list of results to start them."
+
+
 def refusal(scan: Scan, f: Finding) -> str:
     """Why this finding must not be repaired, "" if it may be."""
     playbook = PLAYBOOKS.get(f.cause.repair)
     if not f.cause.repair or f.cause.repair == "disk.clone_first":
         return "This needs a person."
+    if f.cause.repair in WINDOWS_TOOLS:
+        return PRESS_W
+    if f.id.startswith("win.") and any(x.id == "fs.corrupt" and x.volume == f.volume for x in scan.findings):
+        return "The drive's file system has to be repaired first."
     if not playbook:
         return "This version can't repair this yet."
     disk = next((d for d in scan.storage.disks if d.name == f.disk), None)
     if not disk:
         return "It isn't clear which disk this belongs to."
+    return unsafe(scan, disk, next((v for v in scan.storage.volumes if v.name == f.volume), None))
+
+
+def unsafe(scan: Scan, disk: Disk, vol: Optional[Volume]) -> str:
+    """Why nothing on this disk, or in this volume, may be repaired now."""
     if not disk.locked:
         return "The disk couldn't be locked against accidental writes."
-    if any(x.id in FAILING and x.disk == f.disk for x in scan.findings):
+    if any(x.id in FAILING and x.disk == disk.name for x in scan.findings):
         return "The disk is failing. Copy it to a healthy disk first, then repair the copy."
-    vol = next((v for v in scan.storage.volumes if v.name == f.volume), None)
     if any(v.disk is disk and v.fs.type == "raid" for v in scan.storage.volumes) and not (vol and vol.part and vol.fs.type != "raid"):
         return "Systems on RAID aren't repaired automatically."
     if any(v.fs.type == "swap" and v.fs.flags.get("hibernated") for v in scan.storage.volumes if v.disk is disk):
@@ -295,8 +367,8 @@ class Trial:
 
 
 def try_repairs(before: Scan, max_risk: int = 3, warnings: bool = True,
-                progress: Callable[[str], None] = lambda text: None, only: Tuple[str, ...] = ()) -> Trial:
-    """Work out repairs on a copy. `warnings`: also fix what doesn't stop the PC."""
+                progress: Callable[[str], None] = lambda text: None, only: Tuple[str, ...] = (), media: str = "") -> Trial:
+    """Work out repairs on a copy. `warnings`: also fix what doesn't stop the PC. `media`: where a Windows ISO may be."""
     _load()
     trial = Trial(before)
     refused = {}                               # (cause, target) -> why
@@ -340,7 +412,7 @@ def try_repairs(before: Scan, max_risk: int = 3, warnings: bool = True,
                 break
             f, tried = todo[0], tried + 1
             progress(f"Trying: {PLAYBOOKS[f.cause.repair].title}")
-            why, dirty = _attempt(trial, f, max_risk, progress)
+            why, dirty = _attempt(trial, f, max_risk, progress, media)
             if why:
                 refused[(f.id, f.target)] = why
                 if dirty:                      # start over without this step
@@ -358,18 +430,18 @@ def try_repairs(before: Scan, max_risk: int = 3, warnings: bool = True,
     return trial
 
 
-def _attempt(trial: Trial, f: Finding, max_risk: int, progress) -> Tuple[str, bool]:
+def _attempt(trial: Trial, f: Finding, max_risk: int, progress, media: str = "") -> Tuple[str, bool]:
     """Run one playbook and check the result: (why it failed or "", copy was changed)."""
     ov, p, scan = trial.overlay, PLAYBOOKS[f.cause.repair], trial.after
     step = Step(p, f.id, f.target, f.disk, p.risk)
-    ctx, why = None, ""
+    ctx, why, used = None, "", None
     try:
         used = ov.used()
-        ctx = Context(ov, scan, step)
+        ctx = Context(ov, scan, step, media)
         if p.boot_chain and any(bitlocker(v) for v in scan.storage.volumes):
-            ctx.needs_ok("BitLocker may ask for the recovery key at the next start. Make sure you have it "
+            ctx.needs_ok("BitLocker may ask for the recovery key once at the next start. Make sure you have it "
                          "(aka.ms/recoverykey) before you agree.")
-        ctx.storage.discover()
+        ctx.open()
         text = p.run(ctx, f)
         if text:
             ctx.did(text)

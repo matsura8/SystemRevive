@@ -303,6 +303,7 @@ class Storage:
     # -- discovery --
 
     def discover(self) -> None:
+        self.notes, self._tables = [], {}
         if self.overlay:
             self.disks = [replace(l.disk, dev=l.dev, table=ptable.PartTable(), volumes=[], locked=True)
                           for l in self.overlay.layers.values()]

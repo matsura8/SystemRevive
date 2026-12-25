@@ -2,6 +2,7 @@
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -171,6 +172,25 @@ def test_command_line(broken):
     r = revive("undo", "--backup", base, "--image", disk)
     assert r.returncode == 0, r.stdout + r.stderr
     assert digest(disk) == before
+
+
+def test_drive_in_use_for_a_moment(tmp_path, monkeypatch):
+    """Another program has the Windows drive for itself for a second, just when the repair wants to open it."""
+    c = next(c for c in CASES if c.id == "bcd-garbage-bios")
+    disk, real, held = make(c, str(tmp_path / "disk.raw")), repair.Context.ntfs, []
+
+    def ntfs(self, opts, dev, where):
+        if opts.startswith("rw") and not held:
+            fd = os.open(dev, os.O_RDONLY | os.O_EXCL)
+            held.append(threading.Timer(1.2, os.close, [fd]))
+            held[0].start()
+        return real(self, opts, dev, where)
+    monkeypatch.setattr(repair.Context, "ntfs", ntfs)
+    trial = repair.try_repairs(Scan(images=[disk], firmware="bios").run())
+    try:
+        assert held and trial.steps and not trial.failed, trial.failed
+    finally:
+        trial.close()
 
 
 def test_cleaning_up_leaves_other_loop_devices_alone(broken, tmp_path):

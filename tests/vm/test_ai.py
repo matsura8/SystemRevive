@@ -6,7 +6,7 @@ import shutil
 import pytest
 
 from firmware import by_name
-from qemu import boot
+from qemu import boot, copy_patiently
 from test_diagnosis import DIR, DONE
 from test_internal_disk import sha256
 
@@ -53,7 +53,8 @@ def test_malware_scan_with_signatures_from_the_stick(iso, runs_dir, tmp_path):
         pytest.skip("run tests/faults/make_malware.py first")
     disk = str(shutil.copy("/fixtures/malware/disk.raw", tmp_path / "disk.raw"))
     before = sha256(disk)
-    stick = str(shutil.copy(iso, tmp_path / "stick.img"))
+    stick = str(tmp_path / "stick.img")
+    copy_patiently(iso, stick)
     os.truncate(stick, os.path.getsize(stick) + (1 << 30))
     r = boot(by_name("uefi"), stick, os.path.join(runs_dir, "malware-1"), until=DONE, keep_stick=True)   # makes the data partition
     assert "Report saved on this stick" in r.text, r.tail()

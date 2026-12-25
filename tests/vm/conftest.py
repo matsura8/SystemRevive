@@ -1,11 +1,11 @@
 import glob
 import os
-import shutil
 import sys
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(__file__))
+from qemu import copy_patiently      # noqa: E402
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 RUNS = os.path.join(os.path.dirname(__file__), "runs")
@@ -30,6 +30,6 @@ def runs_dir():
 @pytest.fixture
 def stick(iso, tmp_path):
     path = str(tmp_path / "stick.img")
-    shutil.copy(iso, path)
+    copy_patiently(iso, path)
     os.truncate(path, os.path.getsize(path) + (1 << 30))        # room for the undo backup
     return path

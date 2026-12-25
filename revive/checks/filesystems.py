@@ -1,6 +1,7 @@
 """File system health, from structures and the tools' read-only modes."""
 from __future__ import annotations
 
+import os
 import re
 
 from revive.storage import MOUNT_OPTS, human
@@ -94,8 +95,27 @@ def _fat(scan, v) -> None:
                  [("fsck.fat -n", "\n".join(serious[:6]))], 0.8, severity="warning", volume=v)
 
 
+WINDOWS_FOLDERS = ("", "Windows", "Windows/System32", "Windows/System32/config", "Windows/System32/drivers", "Windows/WinSxS", "Users")
+
+
+def _ntfs(scan, v) -> None:
+    """There is no read-only check for NTFS outside Windows, but these folders must at least be readable."""
+    for folder in WINDOWS_FOLDERS:
+        path = v.root.resolve(folder) if folder else v.root.path
+        try:
+            if path and os.path.isdir(path):
+                os.listdir(path)
+        except OSError as exc:
+            where = "\\" + folder.replace("/", "\\")
+            scan.add("fs.corrupt", v.describe(), f"The list of files in {where} is damaged.",
+                     [(f"{v.name}:{where}", f"can't be listed: {exc.strerror}")], 0.95, volume=v)
+            return
+
+
 def check_mounted(scan) -> None:
     for v in scan.storage.volumes:
+        if v.fs.type == "ntfs" and v.root:
+            _ntfs(scan, v)
         if v.fs.type in MOUNT_OPTS and not v.fs.damaged and v.root is None and v.disk and v.disk.locked:
             known = next((f for f in scan.findings if f.volume == v.name and f.id == "fs.corrupt"), None)
             if known:

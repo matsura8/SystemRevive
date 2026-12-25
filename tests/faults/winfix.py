@@ -109,6 +109,7 @@ def _windows(root):
     sh("cp", TMP, f"{root}/Users/Kim/NTUSER.DAT")
     os.makedirs(f"{root}/{SYS}/config")
     os.makedirs(f"{root}/Users/Public")
+    _spares(root)
     hive(TMP, system_tree())
     sh("cp", TMP, f"{root}/{SYS}/config/SYSTEM")
     hive(TMP, software_tree())
@@ -116,6 +117,58 @@ def _windows(root):
     hive(TMP, {"SAM": {}})
     for n in ("SAM", "SECURITY", "DEFAULT"):
         sh("cp", TMP, f"{root}/{SYS}/config/{n}")
+
+
+KEY = "31bf3856ad364e35_10.0.26100.5074_none_08242f0f64036cc8"
+
+
+def packed(data):
+    """The form of files in WinSxS/Backup, with the contents simply stored."""
+    size = 1 << 20
+    parts = [data[i:i + size] for i in range(0, len(data), size)]
+    return struct.pack("<4sII", b"DCS\1", len(parts), len(data)) + b"".join(struct.pack("<II", len(p) + 4, len(p)) + p for p in parts)
+
+
+def _spares(root):
+    """Windows' own spare copies: second names for the same files, packed copies of the core, boot files."""
+    names = [f"{SYS}/{n}" for n in CORE] + [f"{SYS}/drivers/{n}" for n in os.listdir(f"{root}/{SYS}/drivers") if n.endswith(".sys")]
+    os.makedirs(f"{root}/Windows/WinSxS/Backup")
+    for rel in names:
+        n = rel.rsplit("/", 1)[1]
+        part = f"amd64_test-{n.replace('.', '-').lower()}_{KEY}"
+        os.makedirs(f"{root}/Windows/WinSxS/{part}")
+        os.link(f"{root}/{rel}", f"{root}/Windows/WinSxS/{part}/{n}")
+        if n in CORE[:12]:
+            with open(f"{root}/{rel}", "rb") as f:
+                _put(f"{root}/Windows/WinSxS/Backup/{part}_{n}_0fb0ab79", packed(f.read()))
+    for n in ("bootmgfw.efi", "bootmgr.efi", "memtest.efi", "en-US/bootmgfw.efi.mui"):
+        _put(f"{root}/Windows/Boot/EFI/{n}", program(n))
+    for n in ("bootmgr", "bootnxt", "memtest.exe", "en-US/bootmgr.exe.mui"):
+        _put(f"{root}/Windows/Boot/PCAT/{n}", program(n))
+    _put(f"{root}/Windows/Boot/Fonts/segoe_slboot.ttf")
+    _put(f"{root}/Windows/Boot/Resources/bootres.dll", program("bootres"))
+    _put(f"{root}/{SYS}/en-US/winload.efi.mui")
+    hive(TMP, template())
+    sh("cp", TMP, f"{root}/{SYS}/config/BCD-Template")
+
+
+def template():
+    """Like the template Windows makes boot configurations from, with the entries that matter."""
+    def thing(kind, **elements):
+        return {"Description": {"@Type": kind}, "Elements": {k[1:]: {"@Element": v} for k, v in elements.items()}}
+    settings = "{7ea2e1ac-2e61-4728-aaa3-896d9d0a9f0e}"
+    out = {settings: thing(0x20100000), "{6efb52bf-1766-41db-a6b3-0ee5eff72bd7}": thing(0x20200003, _14000006=[settings]),
+           BOOTMGR: thing(0x10100002, _12000004="Windows Boot Manager", _14000006=[settings], _25000004=b"\x1e", _45000001=b"\1"),
+           "{b2721d73-1db4-4c62-bf78-c548a880142d}": thing(0x10200005, _12000002="\\boot\\memtest.exe", _1600000b=b"\1")}
+    for n, end in enumerate(("efi", "exe")):
+        shared = {"_12000005": "en-US", "_45000001": b"\2"}
+        out["{b012b84d-c47c-4ed5-b722-c0c42163e56%d}" % n] = thing(0x10200003, _22000002="\\windows", _25000020=b"\0",
+                                                                  _42000002=f"\\system32\\winload.{end}", **shared)
+        out["{7254a080-1510-4e85-ac0f-e7fb3d44473%d}" % n] = thing(0x10200003, _26000022=b"\1", _42000003="\\boot.wim",
+                                                                  _42000002=f"\\system32\\winload.{end}", **shared)
+        out["{0c334284-9a41-4de1-99b3-a7e87e8ff07%d}" % n] = thing(0x10200004, _22000002="\\hiberfil.sys",
+                                                                  _42000002=f"\\system32\\winresume.{end}", **shared)
+    return {"Description": {"@KeyName": "BCD00000000"}, "Objects": out}
 
 
 def _format(img, num, *cmd):
@@ -133,8 +186,8 @@ def make_uefi(path):
     _format(img, 3, "mkfs.ntfs", "-Q", "-F", "-L", "Windows")
     _format(img, 4, "mkfs.ntfs", "-Q", "-F")
     with img.mounted(1) as d:
-        _put(f"{d}/EFI/Microsoft/Boot/bootmgfw.efi")
-        _put(f"{d}/EFI/Boot/bootx64.efi")
+        _put(f"{d}/EFI/Microsoft/Boot/bootmgfw.efi", program("bootmgfw.efi"))
+        _put(f"{d}/EFI/Boot/bootx64.efi", program("bootmgfw.efi"))
         hive(TMP, bcd_tree(device(WIN, DISK), "\\Windows\\system32\\winload.efi"))
         sh("cp", TMP, f"{d}/EFI/Microsoft/Boot/BCD")
     with img.mounted(3) as d:

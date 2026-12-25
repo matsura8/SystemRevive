@@ -41,6 +41,10 @@ MAY_CHANGE = {
     "linux.packages": r"^(var/lib/dpkg/|var/log/|var/cache/)",
     "win.driver": r"config/SYSTEM$",
     "win.registry": r"config/(SYSTEM|SOFTWARE)",
+    "win.bcd": r"^(EFI/|Boot/|bootmgr$|BOOTNXT$)",
+    "win.bootmgr": r"^(EFI/|Boot/|bootmgr$|BOOTNXT$)",
+    "win.loader": r"^(EFI/Microsoft/Boot/BCD|Windows/(System32|WinSxS/.*)/winload\.(efi|exe))$",
+    "win.system_files": r"^Windows/(System32|WinSxS/.*)/(ntoskrnl\.exe|ntdll\.dll)$",
 }
 
 

@@ -20,6 +20,27 @@ SB_REJECT = re.compile(
 )
 
 
+def copy_patiently(source: str, target: str) -> None:
+    """Docker Desktop's shared folders say "Cannot allocate memory" now and then in large files. Go on where that happened."""
+    size, pos, left = os.path.getsize(source), 0, 60
+    with open(target, "wb") as out:
+        while pos < size:
+            try:
+                with open(source, "rb", buffering=0) as f:
+                    f.seek(pos)
+                    while data := f.read(1 << 20):
+                        out.write(data)
+                        pos += len(data)
+                if pos < size:
+                    raise OSError(f"{source} ended early")
+            except OSError:
+                left -= 1
+                if not left:
+                    raise
+                out.seek(pos)
+                time.sleep(2)
+
+
 def kvm_available() -> bool:
     return os.access("/dev/kvm", os.R_OK | os.W_OK)
 
@@ -47,7 +68,7 @@ class BootResult:
 def build_command(variant: Variant, iso: str, vars_file: Optional[str], serial_log: str,
                   accel: str = "kvm", mem_mib: int = 3072,
                   internal_disk: Optional[str] = None,
-                  keep_stick: bool = False, monitor: str = "none") -> List[str]:
+                  keep_stick: bool = False, monitor: str = "none", restart: bool = False) -> List[str]:
     machine = "q35,smm=on" if variant.secure_boot else "q35"
     cmd = [
         "qemu-system-x86_64",
@@ -69,7 +90,7 @@ def build_command(variant: Variant, iso: str, vars_file: Optional[str], serial_l
     if internal_disk:
         # SATA, so the guest sees it before the USB stick, as on most real PCs.
         cmd += [
-            "-drive", f"if=none,id=internal,format=raw,file={internal_disk}",
+            "-drive", f"if=none,id=internal,format={'qcow2' if internal_disk.endswith('.qcow2') else 'raw'},file={internal_disk}",
             "-device", "ide-hd,drive=internal,bus=ide.0,bootindex=2",
         ]
     if variant.firmware == "uefi":
@@ -82,7 +103,7 @@ def build_command(variant: Variant, iso: str, vars_file: Optional[str], serial_l
             "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={variant.code}",
             "-drive", f"if=pflash,format=raw,unit=1,file={vars_file}",
         ]
-    return cmd
+    return [c for c in cmd if not (restart and c == "-no-reboot")]
 
 
 def parse_marker(line: str) -> Dict[str, str]:
@@ -151,7 +172,7 @@ def _run_once(variant: Variant, iso: str, workdir: str, accel: str, timeout: flo
               stop_on_reject: bool, reject_grace: float,
               internal_disk: Optional[str] = None, until: Optional[str] = None,
               keep_stick: bool = False, keys: Keys = (), vars_from: Optional[str] = None,
-              mem_mib: int = 3072) -> BootResult:
+              mem_mib: int = 3072, restart: bool = False) -> BootResult:
     serial_log = os.path.join(workdir, "serial.log")
     stderr_log = os.path.join(workdir, "qemu-stderr.txt")
     for path in (serial_log, stderr_log):
@@ -164,7 +185,7 @@ def _run_once(variant: Variant, iso: str, workdir: str, accel: str, timeout: flo
     if os.path.exists(mon):
         os.remove(mon)
     cmd = build_command(variant, iso, vars_file, serial_log, accel=accel, mem_mib=mem_mib,
-                        internal_disk=internal_disk, keep_stick=keep_stick,
+                        internal_disk=internal_disk, keep_stick=keep_stick, restart=restart,
                         monitor=f"unix:{mon},server=on,wait=off" if keys else "none")
     keyboard = _Keyboard(mon, keys)
     with open(os.path.join(workdir, "qemu-cmd.txt"), "w") as f:
@@ -212,12 +233,13 @@ def boot(variant: Variant, iso: str, workdir: str, timeout: Optional[float] = No
          stop_on_reject: bool = False, reject_grace: float = 45.0,
          internal_disk: Optional[str] = None, until: Optional[str] = None,
          keep_stick: bool = False, keys: Keys = (), vars_from: Optional[str] = None,
-              mem_mib: int = 3072) -> BootResult:
+         mem_mib: int = 3072, restart: bool = False) -> BootResult:
     """Boot until the REVIVE-STATUS marker appears or the timeout passes.
 
     With `until` (a pattern), keep running until the serial console shows it.
     mem_mib: the PC's memory, which decides which AI model is used.
     vars_from: another run's folder, to start with the firmware settings it left.
+    restart: a restart of the guest is followed; otherwise it ends the run.
     keep_stick lets the guest change the image file it boots from.
 
     With stop_on_reject, also stop `reject_grace` seconds after a Secure Boot
@@ -230,11 +252,11 @@ def boot(variant: Variant, iso: str, workdir: str, timeout: Optional[float] = No
     accel = forced or ("kvm" if kvm_available() else "tcg")
     result = _run_once(variant, iso, workdir, accel,
                        timeout or (300.0 if accel == "kvm" else 1800.0),
-                       stop_on_reject, reject_grace, internal_disk, until, keep_stick, keys, vars_from, mem_mib)
+                       stop_on_reject, reject_grace, internal_disk, until, keep_stick, keys, vars_from, mem_mib, restart)
     if result.hypervisor_failure and not forced:
         os.replace(os.path.join(workdir, "qemu-stderr.txt"),
                    os.path.join(workdir, "qemu-stderr.kvm-failure.txt"))
         result = _run_once(variant, iso, workdir, "tcg", timeout or 1800.0,
-                           stop_on_reject, reject_grace, internal_disk, until, keep_stick, keys, vars_from, mem_mib)
+                           stop_on_reject, reject_grace, internal_disk, until, keep_stick, keys, vars_from, mem_mib, restart)
         result.kvm_fallback = True
     return result

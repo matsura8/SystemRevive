@@ -19,10 +19,18 @@ os.environ["DM_DISABLE_UDEV"] = "1"
 
 def own_mounts():
     """Each test process gets mounts of its own. Repairs run programs in a copy of the mount table, so tests side by
-    side would keep each other's drives busy."""
+    side would keep each other's drives busy. And names of its own for opened drives: the kernel gives a closed drive's number to
+    the next one, so for a moment another test's old name leads to our drive. LVM may pick that one, and fail when it's gone."""
     if hasattr(os, "unshare"):
         os.unshare(os.CLONE_NEWNS)
         sh("mount", "--make-rprivate", "/")
+        new = tempfile.mkdtemp()                            # all of /dev: LVM doesn't look into a mount below it
+        sh("mount", "-t", "tmpfs", "-o", "mode=755,size=8m", "dev", new)
+        sh("cp", "-a", "--one-file-system", "/dev/.", new)
+        for d in ("pts", "shm", "mqueue"):
+            if os.path.ismount(f"/dev/{d}"):
+                sh("mount", "--bind", f"/dev/{d}", f"{new}/{d}")
+        sh("mount", "--move", new, "/dev")
 
 
 def quiet(*argv, **kw):

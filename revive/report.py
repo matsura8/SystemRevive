@@ -45,7 +45,13 @@ def repaired(data: Dict) -> List[Dict]:
 
 def verdict(data: Dict) -> str:
     """One sentence that answers "what's wrong with my PC?"."""
-    done = repaired(data)
+    done, handed = repaired(data), data.get("handoff") or {}
+    if handed.get("waiting"):
+        return "Windows' own repair tools haven't run yet."
+    if handed.get("results") and not any(f["severity"] == "critical" for f in data["findings"]):
+        if all(x["ok"] for x in handed["results"]):
+            return "Windows' own repair tools are done. Nothing was found that stops the PC from starting. Remove the stick and restart."
+        return "Windows' own repair tools are done, but couldn't repair everything."
     if done:
         left = [f for f in data["findings"] if f["severity"] == "critical"]
         what = f"{len(done)} repair{'s' if len(done) > 1 else ''} made"
@@ -72,6 +78,9 @@ def verdict(data: Dict) -> str:
 def repair_text(data: Dict) -> List[str]:
     r = data.get("repairs") or {}
     out = []
+    if data.get("handoff"):
+        from revive.handoff import report_lines
+        out += report_lines(data["handoff"])
     if r.get("steps"):
         out.append("Repairs that were made:" if r["applied"] else "Repairs that worked on a trial copy (nothing was written):")
         for i, s in enumerate(r["steps"], 1):
@@ -92,6 +101,8 @@ def text(data: Dict, width: int = 78) -> str:
     out = ["", verdict(data), ""] + ai_text(data) + repair_text(data)
     for s in data["systems"]:
         out.append(f"  System: {s['name']} on {s['volume']}")
+    for m in data.get("media") or []:
+        out.append(f"  Windows files for repairs: {m['name']} ({m['windows']}, build {m['build']}, {m['languages']})")
     for d in data["disks"]:
         out.append(f"  Disk:   {d['name']} {d['model']} {human(d['size'])}".rstrip())
     out.append("")
@@ -112,6 +123,8 @@ def serial_lines(data: Dict) -> List[str]:
     r = data.get("repairs") or {}
     lines = [f"REVIVE-REPAIR: playbook={s['playbook']} cause={s['cause']} risk={s['risk']} applied={int(r['applied'])}"
              for s in r.get("steps", [])]
+    lines += [f"REVIVE-HANDOFF: task={x['task']} ok={int(x['ok'])} code={x['code']}" for x in (data.get("handoff") or {}).get("results", [])]
+    lines += [f"REVIVE-MEDIA: build={m['build']} arch={m['arch']}" for m in data.get("media") or []]
     lines += [f"REVIVE-REFUSED: id={f['id']}" for f in r.get("failed", [])]
     lines += [f"REVIVE-FINDING: id={f['id']} severity={f['severity']} confidence={f['confidence']}"
              for f in data["findings"]]
@@ -193,7 +206,10 @@ def to_html(data: Dict) -> str:
     for s in data["systems"]:
         mode = {True: "UEFI", False: "BIOS"}.get(s["needs_uefi"], "unknown")
         p.append(f"<tr><td>{e(s['name'])}<td>{e(s['volume'])}<td>{mode}</tr>")
-    p.append("</table></div><h2>Disks</h2>")
+    p.append("</table></div>")
+    p += [f"<p class=soft>Windows files for repairs: {e(m['name'])} ({e(m['windows'])}, build {e(m['build'])}, {e(m['languages'])})</p>"
+          for m in data.get("media") or []]
+    p.append("<h2>Disks</h2>")
     for d in data["disks"]:
         health = ", ".join(f"{k} {v}" for k, v in d["health"].items())
         p.append(f"<div class='card scroll'><h3>{e(d['name'])} {e(d['model'])}</h3><p class=soft>{e(human(d['size']))}, "

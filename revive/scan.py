@@ -46,7 +46,7 @@ class Finding:
     disk: str = ""
     volume: str = ""
     because: Optional["Finding"] = None
-    about: List[str] = field(default_factory=list)      # mount points, for ranking
+    about: List[str] = field(default_factory=list)      # mount points (Linux) or files (Windows) it is about
 
     @property
     def id(self) -> str:
@@ -64,7 +64,7 @@ class Finding:
 class Scan:
     def __init__(self, images: Optional[List[str]] = None, firmware: Optional[str] = None,
                  progress: Optional[Callable[[str], None]] = None, overlay=None, thorough: bool = False,
-                 malware: Optional[str] = None, keys: Optional[Dict[str, str]] = None):
+                 malware: Optional[str] = None, keys: Optional[Dict[str, str]] = None, reported: Optional[Dict[str, Dict]] = None):
         self.thorough = thorough                  # take the time to look at everything
         self.malware = malware                    # None: no malware scan; else a folder with signatures, or ""
         self.images = images or []
@@ -77,6 +77,10 @@ class Scan:
         self.systems: List[System] = []
         self.findings: List[Finding] = []
         self.notes: List[str] = []
+        self.places: List[tuple] = []         # ("recovery", "store" or "media", volume, folder): for handoff.py and winmedia.py
+        self.media: List[Dict[str, str]] = []           # Windows ISOs on the stick
+        self.reported = reported or {}        # partition -> files that Windows' tools couldn't repair there (handoff.lost_files)
+        self.lost_in_store: Dict[str, Dict] = {}        # volume -> those of them that are still damaged: {component/file: checksums}
         self.lost: List[tuple] = []           # (disk, offset, file system) outside every partition
         self.progress = progress or (lambda text: None)
         self.inherited: List[Finding] = []
@@ -103,11 +107,14 @@ class Scan:
 
     def again(self, overlay=None) -> "Scan":
         """The same diagnosis on the trial copy of the disks (repair.py)."""
-        other = Scan(self.images, self.firmware, self.progress if not overlay else None, overlay, keys=self.keys)
+        other = Scan(self.images, self.firmware, self.progress if not overlay else None, overlay, keys=self.keys,
+                     reported=self.reported)
+        other.media = self.media
         other.inherited = [f for f in self.findings if f.id == "win.system_files.damaged"]      # slow to find again
         return other.run()
 
     def run(self) -> "Scan":
+        from revive import handoff
         from revive.checks import boot, filesystems, hardware, linux, windows
         steps = [
             ("Checking hardware", hardware.check),
@@ -121,6 +128,7 @@ class Scan:
             ("Checking Windows", windows.check),
             ("Checking how the PC starts", boot.check_boot),
             ("Checking for read errors", hardware.check_kernel_log),
+            ("Looking for Windows' own repair tools", handoff.look),
         ]
         if self.malware is not None and not self.storage.overlay:
             from revive import malware
@@ -151,6 +159,8 @@ class Scan:
         for f in self.findings:
             if f.id.startswith(("fs.", "linux.", "win.")) and f.severity == "critical" and f.disk:
                 f.because = first(("hw.disk.failing", "hw.disk.read_errors"), disk=f.disk)
+            if f.id.startswith("win.") and f.volume:
+                f.because = f.because or first(("fs.corrupt",), volume=f.volume)
             if f.id in ("linux.fstab.missing_device", "linux.boot.wrong_root", "win.bcd.wrong_device"):
                 f.because = f.because or first(("fs.unrecognized", "fs.superblock_damaged", "disk.gpt.destroyed",
                                                 "disk.table.missing", "disk.partition.lost"))
@@ -190,6 +200,7 @@ class Scan:
                       for d in self.storage.disks],
             "systems": [{"kind": s.kind, "name": s.name, "volume": s.volume.name, "needs_uefi": s.needs_uefi,
                          "facts": s.facts} for s in self.systems],
+            "media": self.media,
             "locked": [{"name": v.name, "kind": v.crypt.name} for v in self.locked()],
             "findings": [f.to_dict() for f in self.findings],
             "notes": self.notes,

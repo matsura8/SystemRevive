@@ -271,8 +271,9 @@ class Session:
             raise CannotWrite("this repair was already undone" if self.info["state"] == "undone"
                               else "nothing was written in this session")
         found = self.match(disks)
-        used = "The disk was used since the repair. Undoing it now could damage files, so nothing was changed. " \
-               f"Copies of changed settings files are in {os.path.join(self.folder, 'files')}"
+        used = "The disk was used since the repair. Undoing it now could damage files, so nothing was changed"
+        if os.path.isdir(os.path.join(self.folder, "files")):
+            used += f". Copies of changed settings files are in {os.path.join(self.folder, 'files')}"
         for i, disk in found.items():
             if self._compare(i, disk):
                 raise CannotWrite(used)

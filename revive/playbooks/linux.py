@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import stat
+from contextlib import nullcontext
 from typing import Dict, List, Optional, Tuple
 
 from revive.checks import linux as checks
@@ -95,7 +96,22 @@ def _corrected(ctx: Context, g: Guest, w: List[str], named) -> Tuple[Optional[Li
     return w, "this drive isn't connected, so Linux no longer waits for it"
 
 
-@playbook("linux.fstab.rebuild", "Make a new list of drives for Linux to mount", 2)
+def _boot_volume(ctx: Context, parts, root) -> Optional[object]:
+    """The one drive that holds kernels and a boot menu, when / has none."""
+    found = []
+    for v in parts:
+        if v is root or v.fs.damaged or not v.fs.type.startswith(("ext", "xfs", "btrfs")):
+            continue
+        try:
+            with ctx.mounted(v, write=False) as r:
+                if any(n.startswith("vmlinuz") for n in r.list("/")) and (r.list("grub") or r.list("grub2") or r.list("loader")):
+                    found.append(v)
+        except Cannot:
+            continue
+    return found[0] if len(found) == 1 else None
+
+
+@playbook("linux.fstab.rebuild", "Make a new list of drives for Linux to mount", 2, reveals=AFTER_BOOT_CONFIG)
 def rebuild_fstab(ctx, f):
     system = ctx.linux(f)
     with Guest(ctx, system) as g:
@@ -106,6 +122,9 @@ def rebuild_fstab(ctx, f):
             root[0] = g.volume.aliases[0]
         lines = [f"# Made by SystemRevive on {stamp()} from the drives that were found.", _line(root)]
         parts = [v for v in ctx.storage.volumes if v.disk and v.disk.name == g.volume.disk.name]
+        boot = None if _versions(g) else _boot_volume(ctx, parts, g.volume)
+        if boot:
+            lines.append(_line([f"UUID={boot.fs.uuid}", "/boot", boot.fs.type, "defaults", "0", "2"]))
         if g.esp:
             lines.append(_line([f"UUID={g.esp.fs.uuid}", g.esp_at, "vfat", "umask=0077", "0", "1"]))
         for v in parts:
@@ -113,7 +132,7 @@ def rebuild_fstab(ctx, f):
                 lines.append(_line([f"UUID={v.fs.uuid}", "none", "swap", "sw", "0", "0"]))
         g.write("etc/fstab", ("\n".join(lines) + "\n").encode())
         g.relabel()
-        others = [v.describe() for v in parts if v.fs.type.startswith(("ext", "xfs", "btrfs")) and v.name != g.volume.name]
+        others = [v.describe() for v in parts if v.fs.type.startswith(("ext", "xfs", "btrfs")) and v.name != g.volume.name and v is not boot]
     if others:
         ctx.needs_ok("These drives aren't in the new list, and may need to be added by hand: " + ", ".join(others))
     return f"/etc/fstab was written again with {len(lines) - 1} drives."
@@ -150,18 +169,66 @@ def make_initramfs(ctx: Context, g: Guest, version: str) -> None:
         g.write(extra, b"MODULES=most\n")
         try:
             g.remove(f"boot/initrd.img-{version}")
-            g.run("update-initramfs", "-c", "-k", version, what=what)
+            table = _marked_crypttab(ctx, g)
+            with g.shown("etc/crypttab", table.encode("utf-8", "surrogateescape")) if table else nullcontext():
+                g.run("update-initramfs", "-c", "-k", version, what=what)
         finally:
             g.remove(extra)
     elif g.has("dracut"):
         g.run("dracut", "--force", "--no-hostonly", "--kver", version, "/" + _image_name(g, version), what=what)
     elif g.has("mkinitcpio"):
+        if g.volume.behind:
+            raise Cannot("The startup image of an encrypted system like this one has to be built by hand.")
         g.run("mkinitcpio", "-P", "-S", "autodetect", what=what)
         return
     else:
         raise Cannot("The system has no tool that builds the startup image.")
     if (g.root.size(_image_name(g, version)) or 0) < 1 * MIB:
         raise Cannot("The new startup image is incomplete.")
+    if g.volume.behind and not _can_unlock(ctx, g, version):
+        raise Cannot("The new startup image couldn't ask for the key of the encrypted drive, so it isn't used.")
+
+
+def _is_for(ctx: Context, line: List[str], c) -> bool:
+    """Is this line of a crypttab about the encrypted drive `c`?"""
+    return len(line) > 1 and (line[0] == ctx.storage.names.get(c.id) or c.id in line[1])
+
+
+def _marked_crypttab(ctx: Context, g: Guest) -> str:
+    """Debian's tools ask the kernel which encrypted drives the system is on. Here they aren't allowed to, and would leave
+    out all of them. An entry with the option "initramfs" is always used. "" if nothing has to be marked."""
+    lines = (g.root.read("etc/crypttab") or b"").decode("utf-8", "surrogateescape").splitlines()
+    out = []
+    for text in lines:
+        f = text.split()
+        if len(f) in (3, 4) and not f[0].startswith("#") and any(_is_for(ctx, f, c) for c in g.volume.under):
+            options = f[3].split(",") if len(f) == 4 else []
+            if "initramfs" not in options:
+                text = " ".join([*f[:3], ",".join([*options, "initramfs"])])
+        out.append(text)
+    return "\n".join(out) + "\n" if out != lines else ""
+
+
+def _can_unlock(ctx: Context, g: Guest, version: str) -> bool:
+    """Would this startup image open the encrypted drive Linux is on?"""
+    image = "/" + _image_name(g, version)
+    if g.has("unmkinitramfs"):                       # it must hold the tool, and a line for every drive the system is on
+        place = "tmp/revive-image"
+        g.run("unmkinitramfs", image, "/" + place, what="Checking the startup image")
+        try:
+            tool, usable = False, []
+            for part in [place] + [f"{place}/{n}" for n in g.root.list(place)]:
+                tool = tool or any(g.root.exists(f"{part}/{d}/cryptsetup") for d in ("sbin", "usr/sbin", "bin", "usr/bin"))
+                for f in (l.split() for l in g.text(f"{part}/cryptroot/crypttab").splitlines()):
+                    # A key in a file only helps if the image holds that file.
+                    if len(f) > 2 and (f[2] == "none" or "keyscript=" in "".join(f[3:])
+                                       or f[2].startswith("/cryptroot/") and g.root.exists(part + f[2])):
+                        usable.append(f)
+            return tool and all(any(_is_for(ctx, f, c) for f in usable) for c in g.volume.under)
+        finally:
+            shutil.rmtree(g.root.resolve(place) or "", ignore_errors=True)
+    lister = g.has("lsinitrd", "lsinitcpio")
+    return bool(lister) and "cryptsetup" in g.run(lister, image, what="Checking the startup image").out
 
 
 @playbook("linux.initramfs.rebuild", "Build the Linux startup image again", 2)
@@ -220,7 +287,7 @@ def make_config(ctx: Context, g: Guest) -> None:
     entries = checks._entries(g.root, None)[1]
     if not entries:
         raise Cannot("The new GRUB menu has no entries.")
-    if any(re.search(r"root=/dev/(loop|dm-)", e["args"]) for e in entries):
+    if any(re.search(r"root=/dev/(loop|dm-|mapper/revive-)", e["args"]) for e in entries):
         raise Cannot("The new GRUB menu doesn't name the system's drive in a way that works outside of SystemRevive.")
     ctx.did(f"The GRUB menu /{path} was made again.")
 

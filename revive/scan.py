@@ -63,18 +63,23 @@ class Finding:
 
 class Scan:
     def __init__(self, images: Optional[List[str]] = None, firmware: Optional[str] = None,
-                 progress: Optional[Callable[[str], None]] = None, overlay=None):
+                 progress: Optional[Callable[[str], None]] = None, overlay=None, thorough: bool = False,
+                 malware: Optional[str] = None, keys: Optional[Dict[str, str]] = None):
+        self.thorough = thorough                  # take the time to look at everything
+        self.malware = malware                    # None: no malware scan; else a folder with signatures, or ""
         self.images = images or []
         self.live = not self.images
         # For image files we can't know how the PC starts unless told.
         self.firmware = firmware or (sysinfo.firmware_type() if self.live else None)
         self.runner = Runner()
-        self.storage = Storage(self.runner, self.images, overlay)
+        self.keys = keys                          # of encrypted drives; None: they stay locked
+        self.storage = Storage(self.runner, self.images, overlay, keys=keys)
         self.systems: List[System] = []
         self.findings: List[Finding] = []
         self.notes: List[str] = []
         self.lost: List[tuple] = []           # (disk, offset, file system) outside every partition
         self.progress = progress or (lambda text: None)
+        self.inherited: List[Finding] = []
         self.started = time.time()
         self.seconds = 0.0
 
@@ -98,7 +103,8 @@ class Scan:
 
     def again(self, overlay=None) -> "Scan":
         """The same diagnosis on the trial copy of the disks (repair.py)."""
-        other = Scan(self.images, self.firmware, self.progress if not overlay else None, overlay)
+        other = Scan(self.images, self.firmware, self.progress if not overlay else None, overlay, keys=self.keys)
+        other.inherited = [f for f in self.findings if f.id == "win.system_files.damaged"]      # slow to find again
         return other.run()
 
     def run(self) -> "Scan":
@@ -116,6 +122,9 @@ class Scan:
             ("Checking how the PC starts", boot.check_boot),
             ("Checking for read errors", hardware.check_kernel_log),
         ]
+        if self.malware is not None and not self.storage.overlay:
+            from revive import malware
+            steps.append(("Looking for malware", lambda s: malware.check(s, s.malware)))
         if self.storage.overlay:             # the copy has no hardware of its own
             steps = [s for s in steps if s[1] not in (hardware.check, hardware.check_disks, hardware.check_kernel_log)]
         try:
@@ -151,9 +160,17 @@ class Scan:
                 root = first(("linux.boot.wrong_root",), target=f.target)
                 causes = [esp if w in ("/boot/efi", "/efi") else root if w == "/" else None for w in f.about]
                 f.because = causes[0] if causes and all(causes) else None
+            if not f.because and f.id in ("linux.kernel.missing", "linux.initramfs.missing", "linux.grub.config_missing"):
+                f.because = first(("linux.fstab.missing",), target=f.target)      # a /boot of its own isn't found without it
             if not f.because and f.id == "linux.initramfs.damaged":
                 f.because = first(("fs.full",))
         self.findings.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.because is not None, -f.confidence))
+
+    def locked(self) -> List[Volume]:
+        return [v for v in self.storage.volumes if v.crypt and not v.crypt.opened]
+
+    def unlocked(self) -> List[Volume]:
+        return [v for v in self.storage.volumes if v.crypt and v.crypt.opened]
 
     # -- results --
 
@@ -173,6 +190,7 @@ class Scan:
                       for d in self.storage.disks],
             "systems": [{"kind": s.kind, "name": s.name, "volume": s.volume.name, "needs_uefi": s.needs_uefi,
                          "facts": s.facts} for s in self.systems],
+            "locked": [{"name": v.name, "kind": v.crypt.name} for v in self.locked()],
             "findings": [f.to_dict() for f in self.findings],
             "notes": self.notes,
             "commands": self.runner.log,

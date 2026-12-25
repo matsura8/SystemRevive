@@ -108,7 +108,7 @@ def test_question_is_closed():
     ai.judge(ai.make_case("odd", [f("fs.dirty")], [{"source": "log", "text": "x"}]), e)
     item = e.form["properties"]
     assert item["evidence"]["items"]["enum"] == ["e1", "e2", "e3"]
-    assert set(item["cause_id"]["enum"]) == set(CAUSES) | {"unknown"}
+    assert set(item["cause_id"]["enum"]) == {c.id for c in CAUSES.values() if c.for_ai} | {"unknown"}
 
 
 def test_logs_are_shortened_to_the_telling_lines():

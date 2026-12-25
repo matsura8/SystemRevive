@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from typing import Dict, Optional, Sequence, TextIO
 
 from revive.report import repaired
@@ -78,11 +79,27 @@ def mirror_to_serial(status: Status, dev_root: str = "/dev", lines: Sequence[str
         except OSError:
             continue
         try:
-            os.write(fd, ("\r\n" + "\r\n".join(lines or [status.marker()]) + "\r\n").encode())
+            _write_all(fd, ("\r\n" + "\r\n".join(lines or [status.marker()]) + "\r\n").encode())
         except OSError:
             pass
         finally:
             os.close(fd)
+
+
+def _write_all(fd: int, data: bytes, seconds: float = 5) -> None:
+    """Write everything to a serial port, but never wait for it forever.
+
+    The port refuses a write while the login prompt is writing to it, and takes
+    only part of a long one.
+    """
+    end = time.monotonic() + seconds
+    while data:
+        try:
+            data = data[os.write(fd, data):]
+        except BlockingIOError:
+            if time.monotonic() > end:
+                return
+            time.sleep(0.02)
 
 
 def _progress(out: TextIO):
@@ -94,11 +111,23 @@ def _cmdline() -> str:
         return f.read()
 
 
-def diagnose(status: Status, out: TextIO, repairs: Optional[Dict] = None):
-    """Examine the PC and save the report: (scan, report data)."""
+def diagnose(status: Status, out: TextIO, repairs: Optional[Dict] = None, everything: bool = False,
+             keys: Optional[Dict[str, str]] = None):
+    """Examine the PC and save the report: (scan, report data). everything = also all program files and malware."""
+    import contextlib
+
+    from revive import stick
     from revive.scan import Scan
 
-    scan = Scan(progress=_progress(out)).run()
+    with contextlib.ExitStack() as stack:
+        folder = ""
+        if everything:
+            try:
+                folder = os.path.join(stack.enter_context(stick.opened(_cmdline())), "clamav")
+            except (stick.NoStick, OSError, subprocess.SubprocessError):
+                pass
+        scan = Scan(progress=_progress(out), thorough=everything, malware=folder if everything else None,
+                    keys=keys or {}).run()
     data = scan.to_dict()
     if repairs:
         data["repairs"] = repairs
@@ -170,7 +199,46 @@ def _tell(status: Status, out: TextIO, helper, data: Dict) -> str:
 AUTO_WAIT = 20         # seconds to stop an automatic repair before it's written
 
 
-def repair(status: Status, out: TextIO, scan, data: Dict, auto: bool):
+def unlock(status: Status, out: TextIO, scan, keys: Dict[str, str]) -> str:
+    """Ask for the keys of the encrypted drives and add those that fit to `keys`. Returns what to tell the user."""
+    from revive import tui, unlock as crypt
+    todo, new = scan.locked(), 0
+    for v in todo:
+        c, wrong = v.crypt, ""
+        same = next((k for k in keys.values() if not scan.storage.try_key(v, k)), "")       # one key can fit several drives
+        if same:
+            keys[c.id], new = same, new + 1
+            continue
+        if c.kind == "bitlocker":
+            lines = [f"Drive: {v.describe()}" + (f", made as {c.label}" if c.label else ""),
+                     *[f"Recovery key ID: {k}" for k in c.key_ids[:3]], "",
+                     "Type the 48-digit recovery key" + (", or the drive's password." if c.password else ". The dashes don't matter."),
+                     "It's often in the Microsoft account of the PC's owner (aka.ms/recoverykey), or with the company's IT department. "
+                     "The first characters of the ID tell you which key it is. A PIN or Windows password doesn't work here."]
+        else:
+            lines = [f"Drive: {v.describe()}", "", "Type the passphrase that Linux asks for when it starts.",
+                     "The keyboard layout here is US English."]
+        lines += ["", "The drive is opened for reading only; a repair (F) writes to it only after you agree. "
+                  "The key stays in memory until the PC is turned off or you open the shell. "
+                  "The report on this stick isn't encrypted, and will name what is found on the drive."]
+        while True:
+            typed = tui.tell("Unlock an encrypted drive", ([f"Not opened: {wrong}", ""] if wrong else []) + lines, secret=True)
+            if not typed:
+                break
+            key, wrong = crypt.tidy(c.kind, typed)
+            if not wrong:
+                out.write("\033[2J\033[H\n  Trying the key. This can take a few seconds ...\n")
+                out.flush()
+                wrong = scan.storage.try_key(v, key)
+            if not wrong:
+                keys[c.id], new = key, new + 1
+                break
+            wrong = wrong[0].upper() + wrong[1:] + ("" if wrong.endswith(".") else ".")
+    mirror_to_serial(status, lines=[f"REVIVE-UNLOCK: locked={len(todo)} keys={new}"])
+    return "" if new else "No drive was unlocked."
+
+
+def repair(status: Status, out: TextIO, scan, data: Dict, auto: bool, keys: Optional[Dict[str, str]] = None):
     """Try repairs, ask, write them: (scan, report data) afterwards."""
     from revive import repair as engine, stick, tui, undo
 
@@ -213,7 +281,7 @@ def repair(status: Status, out: TextIO, scan, data: Dict, auto: bool):
     finally:
         trial.close()
     # What counts is what is on the disk now, not what the copy looked like.
-    scan, data = diagnose(status, out, done)
+    scan, data = diagnose(status, out, done, keys=keys)
     return finish("", len(done["steps"]))
 
 
@@ -254,6 +322,7 @@ def run(out: TextIO = sys.stdout) -> int:
         out.flush()
         # After leaving the shell, show the last results instead of scanning again.
         data, scan, fresh = None, None, False
+        keys: Dict[str, str] = {}            # of encrypted drives; never written anywhere
         from revive.ai import Assistant
         helper = Assistant(status.ai_tier)
         repairs, auto, note = status.mode in ("auto", "assist"), status.mode == "auto" and first, ""
@@ -266,7 +335,7 @@ def run(out: TextIO = sys.stdout) -> int:
                     if first and repairs:
                         note = undo_last(status, out, interrupted=True, auto=auto)
                     helper.start()
-                    scan, data = diagnose(status, out)
+                    scan, data = diagnose(status, out, keys=keys)
                     fresh = True
                 open(marker, "w").close()
                 from revive import tui
@@ -295,6 +364,31 @@ def run(out: TextIO = sys.stdout) -> int:
             if choice == "rescan":
                 data, first = None, True
                 continue
+            if choice == "everything":
+                out.write("\033[2J\033[H\n  Checking everything. This changes nothing and can take an hour or more.\n\n")
+                helper.close()               # the malware scanner needs the memory
+                try:
+                    scan, data = diagnose(status, out, everything=True, keys=keys)
+                except Exception as exc:
+                    _report_error(status)
+                    note = f"This stopped unexpectedly: {type(exc).__name__}: {exc}"
+                continue
+            if choice == "unlock":
+                helper.close()               # checking a LUKS passphrase can take 1 GB of memory
+                try:
+                    if scan is None:         # the results are from before the shell was opened
+                        out.write("\033[2J\033[H\n")
+                        scan, data = diagnose(status, out, keys=keys)
+                    note = unlock(status, out, scan, keys)
+                    if not note:
+                        out.write("\033[2J\033[H\n")
+                        helper.start()
+                        scan, data = diagnose(status, out, keys=keys)
+                        fresh = True
+                except Exception as exc:
+                    _report_error(status)
+                    note = f"This stopped unexpectedly: {type(exc).__name__}: {exc}"
+                continue
             if choice == "tell":
                 try:
                     note = _tell(status, out, helper, data)
@@ -308,11 +402,11 @@ def run(out: TextIO = sys.stdout) -> int:
                 try:
                     if choice == "undo":
                         note = undo_last(status, out)
-                        scan, data = diagnose(status, out)
+                        scan, data = diagnose(status, out, keys=keys)
                     else:
                         if scan is None:         # the results are from before the shell was opened
-                            scan, data = diagnose(status, out)
-                        scan, data = repair(status, out, scan, data, auto=False)
+                            scan, data = diagnose(status, out, keys=keys)
+                        scan, data = repair(status, out, scan, data, auto=False, keys=keys)
                 except Exception as exc:
                     _report_error(status)
                     note = f"This stopped unexpectedly: {type(exc).__name__}: {exc}"

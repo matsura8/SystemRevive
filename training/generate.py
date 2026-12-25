@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Makes training examples in exactly the form revive/ai.py asks its questions.
 
-    generate.py OUT.jsonl [--count N] [--seed N] [--scans scans.jsonl]
+    generate.py OUT.jsonl [--count N] [--seed N] [--scans scans.jsonl] [--val VAL.jsonl]
 
-Sources: stories.txt (hand-written), the knowledge base's on-screen texts, and real scans of
-the broken test disks (harvest.py), whose fault is known because it was put there on purpose.
-Nothing from tests/ai/ is used; check() makes sure of it.
+Sources: stories.txt and stories/*.jsonl (written for this), the knowledge base's on-screen texts,
+and real scans of the broken test disks (harvest.py), whose fault is known because it was put
+there on purpose. One in eight texts of stories/ is never trained on: --val writes them out, to
+see whether the model learned something or only remembers. Nothing from tests/ai/ is used;
+check() makes sure of it.
 """
 import argparse
+import glob
 import json
 import os
 import random
-import re
 import sys
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -68,6 +71,16 @@ def stories():
     return out
 
 
+def texts():
+    """(to train on, kept out) of stories/*.jsonl. The same text always lands on the same side."""
+    train, val = [], []
+    for path in sorted(glob.glob(os.path.join(ROOT, "training", "stories", "*.jsonl"))):
+        with open(path, encoding="utf-8") as f:
+            for row in map(json.loads, filter(str.strip, f)):
+                (train if zlib.crc32((row["said"] or row["log"]["text"]).encode()) % 8 else val).append(row)
+    return train, val
+
+
 def typo(r, text):
     """People in trouble type badly."""
     out = list(text)
@@ -80,11 +93,7 @@ def typo(r, text):
 
 
 def say(r, st, cause):
-    a = r.choice(st[cause]["said"])
-    if cause != U and r.random() < .2:                    # half of the story
-        parts = [p for p in re.split(r"(?<=[,.]) ", a) if len(p) > 25]
-        a = r.choice(parts) if parts else a
-    return typo(r, r.choice(OPEN) + a + r.choice(END))
+    return typo(r, r.choice(OPEN) + r.choice(st[cause]["said"]) + r.choice(END))
 
 
 def noisy(r, log):
@@ -95,9 +104,9 @@ def noisy(r, log):
     return {"source": log["source"], "text": "\n".join(lines)}
 
 
-def example(case, cause, evidence):
-    text = "The evidence doesn't point to one of the known causes." if cause == U else CAUSES[cause].why.split(". ")[0].rstrip(".") + "."
-    answer = json.dumps({"evidence": evidence, "explanation": text[:160], "cause_id": cause, "confidence": "high"}, ensure_ascii=False)
+def example(case, cause, evidence, sure="high", why=""):
+    text = why or ("The evidence doesn't point to one of the known causes." if cause == U else CAUSES[cause].why.split(". ")[0].rstrip(".") + ".")
+    answer = json.dumps({"evidence": evidence, "explanation": text[:160], "cause_id": cause, "confidence": sure}, ensure_ascii=False)
     ai.validate(answer, case)                             # the examples must follow the rules themselves
     return {"messages": [{"role": "system", "content": ai.system_prompt()}, {"role": "user", "content": ai.user_prompt(case)},
                          {"role": "assistant", "content": answer}], "cause": cause}
@@ -112,10 +121,27 @@ def finding(c):
     return {"id": c, "detail": ""}
 
 
-def make(r, st, scans):
+def plain(row):
+    """A text of stories/ as it is."""
+    case = ai.make_case(row["said"], [], [row["log"]] if row["log"] else [])
+    return example(case, row["cause"], ids(case, row["cause"]), row["sure"], row["why"])
+
+
+def retold(r, row, side):
+    said = row["said"]
+    if said and ("from" not in row or r.random() < .3):       # real people's texts have their own mistakes
+        said = typo(r, said + (r.choice(END) if r.random() < .3 else ""))
+    case = ai.make_case(said, side if r.random() < .3 else [], [noisy(r, row["log"])] if row["log"] else [])
+    return example(case, row["cause"], ids(case, row["cause"]), row["sure"], row["why"])
+
+
+def make(r, st, scans, new):
     causes = [c for c in st if c != U]
-    kind = r.choices(("said", "logs", "both", "text", "multi", "unknown", "scan"), (30, 16, 12, 8, 14, 13, 14 if scans else 0))[0]
+    kind = r.choices(("new", "said", "logs", "both", "text", "multi", "unknown", "scan"),
+                     (55 if new else 0, 8, 7, 5, 6, 11, 3, 8 if scans else 0))[0]
     side = [finding(c) for c in r.sample(SIDE, r.choice((0, 0, 1, 1, 2)))]
+    if kind == "new":
+        return retold(r, new.pop(), side)
     if kind == "scan":
         s = r.choice(scans)
         found = [dict(f) for f in s["findings"]]
@@ -153,8 +179,8 @@ def make(r, st, scans):
 def check(rows):
     """No training text may appear in the evaluation sets."""
     held = set()
-    for name in ("dev", "heldout"):
-        with open(os.path.join(ROOT, "tests", "ai", name + ".jsonl"), encoding="utf-8") as f:
+    for path in glob.glob(os.path.join(ROOT, "tests", "ai", "*.jsonl")):
+        with open(path, encoding="utf-8") as f:
             for c in map(json.loads, f):
                 held |= {kb.norm(t) for t in [c["said"]] + [x["text"] for x in c["logs"]] if len(kb.norm(t)) > 30}
     text = "\n".join(kb.norm(r["messages"][1]["content"]) for r in rows)
@@ -167,22 +193,36 @@ def main():
     p.add_argument("--count", type=int, default=4000)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--scans")
+    p.add_argument("--val")
+    p.add_argument("--unknown", type=float, default=0.2, help="\"unknown\" texts per text with a cause; more makes the model shy")
     a = p.parse_args()
     r, st = random.Random(a.seed), stories()
+    fresh, kept = texts()
+    new = []
     scans = [json.loads(line) for line in open(a.scans, encoding="utf-8")] if a.scans else []
     rows, seen = [], set()
     for _ in range(a.count * 20):
         if len(rows) == a.count:
             break
-        e = make(r, st, scans)
+        if not new and fresh:                              # every text once before any comes again
+            vague = [row for row in fresh if row["cause"] == U]
+            new = [row for row in fresh if row["cause"] != U]
+            new += r.sample(vague, min(len(vague), round(len(new) * a.unknown)))
+            r.shuffle(new)
+        e = make(r, st, scans, new)
         if e and e["messages"][1]["content"] not in seen:
             seen.add(e["messages"][1]["content"])
             rows.append(e)
-    leaked = check(rows)
+    held = [plain(row) for row in kept]
+    leaked = check(rows + held)
     if leaked:
         sys.exit(f"{leaked} evaluation texts are in the training data")
     with open(a.out, "w", encoding="utf-8", newline="\n") as f:
         f.writelines(json.dumps(e, ensure_ascii=False) + "\n" for e in rows)
+    if a.val:
+        with open(a.val, "w", encoding="utf-8", newline="\n") as f:
+            f.writelines(json.dumps(e, ensure_ascii=False) + "\n" for e in held)
+    print(f"{len(fresh)} texts used, {len(kept)} kept out")
     print(f"{len(rows)} examples, {len({e['cause'] for e in rows})} causes, "
           f"{sum(e['cause'] == U for e in rows) / len(rows):.0%} unknown, no evaluation text among them")
 

@@ -1,5 +1,6 @@
 import glob
 import os
+import shutil
 import sys
 
 import pytest
@@ -24,3 +25,11 @@ def iso():
 @pytest.fixture
 def runs_dir():
     return RUNS
+
+
+@pytest.fixture
+def stick(iso, tmp_path):
+    path = str(tmp_path / "stick.img")
+    shutil.copy(iso, path)
+    os.truncate(path, os.path.getsize(path) + (1 << 30))        # room for the undo backup
+    return path

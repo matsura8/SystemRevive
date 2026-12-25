@@ -23,6 +23,7 @@ class Cause:
     advice: str
     repair: str = ""
     symptoms: Tuple[str, ...] = ()
+    for_ai: bool = True              # in the list the AI picks from; it was trained on exactly these
 
 
 CAUSES: Dict[str, Cause] = {}
@@ -30,6 +31,11 @@ CAUSES: Dict[str, Cause] = {}
 
 def _c(id: str, severity: str, title: str, why: str, advice: str, repair: str = "", *symptoms: str) -> None:
     CAUSES[id] = Cause(id, severity, title, why, advice, repair, symptoms)
+
+
+def _found(id: str, severity: str, title: str, why: str, advice: str) -> None:
+    """A cause only the checks can name, not the AI. There's no automatic repair for it."""
+    CAUSES[id] = Cause(id, severity, title, why, advice, for_ai=False)
 
 
 # --- hardware -------------------------------------------------------------------
@@ -157,7 +163,7 @@ _c("fs.full", "warning", "A drive is full",
    "Free some space.", "fs.free_space", "No space left on device")
 _c("fs.locked", "info", "A volume is encrypted and wasn't examined",
    "Its contents can't be read without the key, so faults inside it can't be seen.",
-   "Keep the BitLocker recovery key or LUKS passphrase ready for repairs.")
+   "Press K on the results screen to unlock it with the BitLocker recovery key or the LUKS passphrase.")
 
 # --- Linux --------------------------------------------------------------------------
 _c("linux.fstab.missing_device", "critical", "Linux waits for a drive that isn't there",
@@ -264,6 +270,90 @@ _c("win.hibernated", "info", "Windows is hibernated or used Fast Startup",
 _c("win.startup_repair_failed", "info", "Windows Startup Repair already tried",
    "Windows ran its own repair and recorded what it found.", "See the recorded result.", "",
    "Startup Repair couldn't repair your PC", "Preparing Automatic Repair", "Automatic Repair couldn't repair your PC")
+
+# --- Windows: damage and settings beyond starting up -------------------------------------
+SFC = ("In the Windows recovery menu, open the command prompt and run: sfc /scannow /offbootdir=C:\\ /offwindir=C:\\Windows "
+       "(use the letter Windows' drive has there). If that can't repair it, reinstall Windows with \"Keep my files\".")
+_found("win.system_files.damaged", "warning", "Windows program files are damaged",
+       "Files that belong to Windows no longer match the checksum or signature they were shipped with, or aren't programs any more. "
+       "That comes from a failing disk, bad memory, a crash while writing, or malware.",
+       "Check the disk's health first. " + SFC)
+_found("win.driver.file_missing", "warning", "A driver Windows loads at startup is gone",
+       "The registry tells Windows to load this driver, but its file doesn't exist. If the driver is marked as essential, Windows "
+       "won't start without it.",
+       "If a program was just removed (often security or backup software), the driver was probably left behind by it. Go back to a "
+       "restore point from before that.")
+_found("win.driver.filter_broken", "critical", "A device driver chain in Windows is broken",
+       "Windows is told to load an extra driver for a whole kind of device, and that driver doesn't exist. Then no device of that "
+       "kind works. For disks, Windows can't start at all.",
+       "This is usually left over from security, backup or CD software. Go back to a restore point from before it was removed.")
+_found("win.signin.settings", "warning", "The programs Windows starts at sign-in were changed",
+       "After you sign in, Windows starts two programs named in the registry. If they're wrong, you get an empty desktop or are "
+       "signed out again at once. Malware also uses these settings.",
+       "If this isn't a kiosk PC, go back to an earlier restore point, and check the PC for malware.")
+_found("win.session.settings", "critical", "Settings Windows needs to start its core are damaged",
+       "The registry no longer names the program that provides Windows' core services, so startup ends in a blue screen.",
+       "Go back to an earlier restore point in the Windows recovery menu.")
+_found("win.service.disabled", "warning", "A service Windows can't do without is turned off",
+       "A core service is set to never start. Windows may hang while starting, refuse to sign in, or lose its network.",
+       "This often comes from \"tuning\" tools. Go back to a restore point from before that.")
+_found("win.registry.partly_damaged", "warning", "A Windows registry file is partly damaged",
+       "The file can be opened, but parts of it break its own rules, or it's a file about accounts and users that can't be opened.",
+       "Check the disk's health, then go back to an earlier restore point in the Windows recovery menu.")
+_found("win.registry.recovered", "warning", "Windows had to repair its registry",
+       "Windows found a damaged registry file and recovered it. Recent settings may be lost. If it happens again, look for the reason.",
+       "Check the disk's health and its cable, and test the memory.")
+_found("win.exe_association", "warning", "Windows no longer knows how to open programs",
+       "The setting that says how .exe files are started was changed, so programs don't open or open something else. Malware does this.",
+       "Check the PC for malware, then go back to an earlier restore point.")
+_found("win.safe_mode_stuck", "warning", "Windows is set to always start in Safe Mode",
+       "The boot configuration has the Safe Mode option turned on permanently.",
+       "In Windows, run msconfig, open the Boot tab and clear \"Safe boot\".")
+_found("win.setup_unfinished", "warning", "Windows setup never finished",
+       "The registry says that an installation or upgrade is still running. If Windows restarts over and over with a setup message, "
+       "this is why.",
+       "Let setup continue once. If it always stops at the same place, install Windows again; choose \"Keep my files\" if it's offered.")
+_found("win.profile.damaged", "warning", "A user's Windows profile is damaged",
+       "Windows can't load this user's settings. The user gets a temporary, empty desktop or can't sign in. The files are still there.",
+       "Copy the user's files first. Then create a new account and move them over.")
+_found("win.update.failed", "warning", "Windows updates keep failing",
+       "Windows tried to install an update and gave up. This can be the reason for restart loops and long waits at startup.",
+       "Look up the error code with T, and make sure there's enough free space.")
+_found("win.component_store.damaged", "warning", "Windows' own repair files are damaged",
+       "Windows keeps a store of its files to repair itself and install updates. Its log says that this store is damaged.",
+       "In Windows, run: DISM /Online /Cleanup-Image /RestoreHealth. If Windows doesn't start, reinstall it with \"Keep my files\".")
+_found("win.driver.crashing", "warning", "A driver is crashing Windows",
+       "The crash records point to one driver, a piece of software for a device or a program.",
+       "Update that driver from the device maker's website, or go back to the previous version in Device Manager. If Windows doesn't "
+       "start, try Safe Mode.")
+_found("win.unexpected_shutdowns", "warning", "The PC went off without shutting down, several times",
+       "Windows noticed after restarting that it hadn't been shut down. Without a crash record, that points to lost power, "
+       "overheating or a freeze.",
+       "Check the power cable and power supply, clean the fans, and test the memory.")
+_found("win.app_crashing", "warning", "A part of Windows' desktop keeps crashing",
+       "A program that Windows needs for signing in or for its desktop ends with an error again and again.",
+       "Remove what was installed just before it started, and update the graphics driver.")
+_found("win.last_errors", "info", "What Windows logged before it stopped",
+       "These are the errors from the last time Windows ran. Many PCs log some that don't matter.",
+       "Look for messages that fit what you see.")
+_found("mal.seen_by_windows", "warning", "Windows found malware on this PC",
+       "Microsoft Defender recorded malware and didn't record that all of it was removed.",
+       "Run a full scan with an up-to-date scanner. Don't sign in to bank or mail accounts on this PC until it's clean.")
+_found("mal.found", "warning", "The malware scanner recognised files on this PC",
+       "ClamAV knows these files as malware. It can be wrong, above all with tools for administrators and old installers.",
+       "Nothing was deleted. Copy your documents (no programs) to a safe place, then clean the PC with an up-to-date scanner or "
+       "reinstall it. Change your passwords from another PC.")
+_found("mal.autostart", "warning", "A program starts with Windows from an unusual place",
+       "Normal programs start from Program Files. This one starts from a temporary or shared folder, or hides its command. "
+       "Malware does that; a few harmless programs do too.",
+       "If you don't know this program, check the PC with a malware scanner.")
+_found("mal.blocked_sites", "warning", "Security and update websites are blocked on this PC",
+       "The hosts file sends addresses of security companies or Microsoft's update service somewhere else. Malware does this to "
+       "stay hidden; some privacy tools do it too.",
+       "If you didn't set this up, check the PC with a malware scanner.")
+_found("win.defender_off", "info", "Microsoft Defender is turned off by a policy",
+       "A setting that normally only administrators use keeps Defender off.",
+       "If nobody did that on purpose, check the PC for malware.")
 
 SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
 

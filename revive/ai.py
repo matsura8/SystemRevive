@@ -114,15 +114,31 @@ def make_case(said: str, findings: Sequence[Dict], logs: Sequence[Dict], facts: 
     return case
 
 
+# Every PC logs errors that mean nothing. In a test they made the larger model guess where it had
+# rightly said "unknown", so the AI gets only the ones about starting, disks, drivers and signing in.
+TELLING = re.compile(r" (?:disk|ntfs|microsoft-windows-ntfs|stor\w+|iastor\w*|nvme|microsoft-windows-(?:kernel-boot|wininit|winlogon|"
+                     r"user profiles service)|service control manager event 7026)\b", re.I)
+
+
+def telling(lines: str) -> str:
+    return "\n".join(l for l in lines.splitlines() if TELLING.match(l[16:]))
+
+
 def _collect(case: Case) -> None:
     if case.said:
         case.add("the user says", case.said)
+    logged = [f for f in case.findings if f["id"] == "win.last_errors"]
+    case.findings = [f for f in case.findings if f["id"] != "win.last_errors"]     # a clue, never a cause
     for f in case.findings[:8]:
         text = f"{f['title']}." + (f" {f['detail']}" if f["detail"] else "") + (f" ({f['target']})" if f["target"] else "")
         logs = [v for v in f["evidence"] if len(v["text"]) > 40][:1]
         case.add(f"scan, {f['severity']}", text[:300], f["id"])
         for v in logs:
             case.add(v["source"], compact(v["text"], 400))
+    for v in (v for f in logged for v in f["evidence"]):
+        if telling(v["text"]):
+            case.logs = True
+            case.add(v["source"], compact(telling(v["text"]), 400))
 
 
 # --- without the model --------------------------------------------------------------
@@ -196,7 +212,7 @@ def by_rules(case: Case, why: str = "") -> Answer:
 
 def system_prompt() -> str:
     """The same for every PC, so the server works through it once, while the disks are examined."""
-    listing = "\n".join(f"{c.id}: {c.title}" for c in CAUSES.values())
+    listing = "\n".join(f"{c.id}: {c.title}" for c in CAUSES.values() if c.for_ai)
     return (
         "You find out why a PC doesn't start. You get numbered evidence and pick the most likely cause from this list:\n"
         f"{listing}\n{UNKNOWN}: The evidence fits no cause above, says too little, or isn't about a PC that fails to start\n\n"
@@ -232,7 +248,7 @@ def schema(case: Case) -> Dict:
             "properties": {
                 "evidence": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"enum": [e.id for e in case.evidence]}},
                 "explanation": {"type": "string", "maxLength": 160},
-                "cause_id": {"enum": list(CAUSES) + [UNKNOWN]},
+                "cause_id": {"enum": [c.id for c in CAUSES.values() if c.for_ai] + [UNKNOWN]},
                 "confidence": {"enum": list(SURE)}}}
 
 

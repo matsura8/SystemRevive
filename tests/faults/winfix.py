@@ -1,5 +1,5 @@
 """Windows disks made from scratch: real partition tables, FAT, NTFS and
-registry hives, but placeholder files instead of Windows programs. They test
+registry hives and event logs, but empty programs instead of Windows' own. They test
 the diagnosis; they can't boot."""
 import os
 import struct
@@ -7,15 +7,20 @@ import uuid
 
 from disk import Image, sh
 from regf import build as hive
+from winmade import event_log, program
 
 DISK = "5ad2ba7e-3c5b-4ee1-9e35-0f6b1c2d3e4f"
 WIN = "0b9c1f0e-77a1-4c1d-8a52-6d1f5e2a9b10"
 SIGNATURE = 0x1BADB007
 MIB = 1 << 20
 BOOTMGR, LOADER = "{9dea862c-5cdd-4e70-acc1-f32b344d4795}", "{c4f3a1d2-9d5e-11ee-8a2b-001122334455}"
+TMP = f"/tmp/hive-{os.getpid()}"                  # tests run side by side
 SYS = "Windows/System32"
 CORE = ("ntoskrnl.exe", "hal.dll", "ntdll.dll", "kernel32.dll", "smss.exe", "csrss.exe", "wininit.exe",
-        "winlogon.exe", "services.exe", "lsass.exe", "winload.efi", "winload.exe")
+        "winlogon.exe", "services.exe", "lsass.exe", "winload.efi", "winload.exe", "userinit.exe", "shell32.dll", "notepad.exe")
+CLASS = "{4d36e967-e325-11ce-bfc1-08002be10318}"
+SID = "S-1-5-21-1111111111-2222222222-3333333333-1001"
+NOW = 1_790_000_000                    # when this Windows last ran
 
 
 def device(part_guid=None, disk_guid=None, start=None, signature=None) -> bytes:
@@ -43,19 +48,45 @@ def bcd_tree(osdevice, loader, with_entry=True):
     return {"Description": {"@KeyName": "BCD00000000"}, "Objects": objects}
 
 
-def system_tree(**changes):
+def system_tree(control=None, setup=None, extra=None, **changes):
     start = dict.fromkeys(("disk", "partmgr", "volmgr", "mountmgr", "volume", "pci", "ACPI", "fltmgr", "storahci",
                            "stornvme"), 0)
     start.update({"Ntfs": 3, "Tcpip": 0, "usbhub": 3, "iaStorV": 3})
     start.update(changes)
     services = {k: {"@Start": v, "@Type": 1, "@ErrorControl": 3} for k, v in start.items() if v is not None}
-    services["storvsc"] = {"@Start": 0, "StartOverride": {"@0": 3}}
-    return {"Select": {"@Current": 1, "@Default": 1}, "ControlSet001": {"Services": services}}
+    services["storvsc"] = {"@Start": 0, "@Type": 1, "@ErrorControl": 3, "StartOverride": {"@0": 3}}
+    services["volsnap"] = {"@Start": 0, "@Type": 1, "@ErrorControl": 3, "@ImagePath": "\\SystemRoot\\System32\\drivers\\volsnap.sys"}
+    for n in ("RpcSs", "DcomLaunch", "EventLog", "ProfSvc"):
+        services[n] = {"@Start": 2, "@Type": 32, "@ErrorControl": 1, "@ImagePath": "%SystemRoot%\\system32\\svchost.exe -k rpcss"}
+    services.update(extra or {})
+    settings = {"Class": {CLASS: {"@UpperFilters": ["partmgr"]}}, "Session Manager": {
+        "@BootExecute": ["autocheck autochk *"],
+        "SubSystems": {"@Windows": "%SystemRoot%\\system32\\csrss.exe ObjectDirectory=\\Windows SharedSection=1024,20480,768"}}}
+    settings.update(control or {})
+    return {"Select": {"@Current": 1, "@Default": 1}, "ControlSet001": {"Services": services, "Control": settings},
+            "Setup": {"@SystemSetupInProgress": 0, "@SetupType": 0, **(setup or {})}}
 
 
-def software_tree():
+def software_tree(logon=None, exe='"%1" %*', run=None, profiles=None):
     return {"Microsoft": {"Windows NT": {"CurrentVersion": {
-        "@ProductName": "Windows 10 Pro", "@CurrentBuild": "26100", "@DisplayVersion": "24H2"}}}}
+        "@ProductName": "Windows 10 Pro", "@CurrentBuild": "26100", "@DisplayVersion": "24H2",
+        "Winlogon": {"@Shell": "explorer.exe", "@Userinit": "C:\\Windows\\system32\\userinit.exe,", **(logon or {})},
+        "ProfileList": profiles or {SID: {"@ProfileImagePath": "C:\\Users\\Kim"}}}},
+        "Windows": {"CurrentVersion": {"Run": {"@SecurityHealth": "%windir%\\system32\\SecurityHealthSystray.exe", **(run or {})}}}},
+        "Classes": {".exe": {"@": "exefile"}, "exefile": {"shell": {"open": {"command": {"@": exe}}}}}}
+
+
+def healthy_events():
+    """Three days of an ordinary PC, with the errors every PC has."""
+    out = []
+    for day in (3, 2, 1):
+        t = NOW - day * 86400
+        out += [("Microsoft-Windows-Kernel-General", 12, 4, t, {"MajorVersion": "10"}), ("EventLog", 6005, 4, t + 20, {}),
+                ("Microsoft-Windows-DistributedCOM", 10016, 3, t + 60, {"param1": "application-specific"}),
+                ("Service Control Manager", 7000, 2, t + 65, {"param1": "Some Updater Service", "param2": "%%1053"}),
+                ("Microsoft-Windows-WindowsUpdateClient", 19, 4, t + 900, {"updateTitle": "Security Update KB5000001"}),
+                ("EventLog", 6006, 4, t + 30000, {})]
+    return out
 
 
 def _put(path, data=b"placeholder, not a real Windows file\n" * 40):
@@ -66,13 +97,25 @@ def _put(path, data=b"placeholder, not a real Windows file\n" * 40):
 
 def _windows(root):
     for n in CORE:
-        _put(f"{root}/{SYS}/{n}")
+        _put(f"{root}/{SYS}/{n}", program(n))
+    _put(f"{root}/Windows/explorer.exe", program("explorer"))
+    for n in ("disk", "partmgr", "volmgr", "mountmgr", "volume", "pci", "ACPI", "fltmgr", "storahci", "stornvme", "Tcpip", "storvsc", "volsnap"):
+        _put(f"{root}/{SYS}/drivers/{n}.sys", program(n))
+    _put(f"{root}/{SYS}/drivers/etc/hosts", b"# Copyright (c) 1993-2009 Microsoft Corp.\r\n127.0.0.1 localhost\r\n0.0.0.0 ads.example.com\r\n")
+    _put(f"{root}/{SYS}/winevt/Logs/System.evtx", event_log(healthy_events()))
+    os.makedirs(f"{root}/Users/Kim")
+    hive(TMP, {"Software": {"Microsoft": {"Windows": {"CurrentVersion": {"Run": {
+        "@OneDrive": '"C:\\Users\\Kim\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe" /background'}}}}}})
+    sh("cp", TMP, f"{root}/Users/Kim/NTUSER.DAT")
     os.makedirs(f"{root}/{SYS}/config")
     os.makedirs(f"{root}/Users/Public")
-    hive("/tmp/h", system_tree())
-    sh("cp", "/tmp/h", f"{root}/{SYS}/config/SYSTEM")
-    hive("/tmp/h", software_tree())
-    sh("cp", "/tmp/h", f"{root}/{SYS}/config/SOFTWARE")
+    hive(TMP, system_tree())
+    sh("cp", TMP, f"{root}/{SYS}/config/SYSTEM")
+    hive(TMP, software_tree())
+    sh("cp", TMP, f"{root}/{SYS}/config/SOFTWARE")
+    hive(TMP, {"SAM": {}})
+    for n in ("SAM", "SECURITY", "DEFAULT"):
+        sh("cp", TMP, f"{root}/{SYS}/config/{n}")
 
 
 def _format(img, num, *cmd):
@@ -92,8 +135,8 @@ def make_uefi(path):
     with img.mounted(1) as d:
         _put(f"{d}/EFI/Microsoft/Boot/bootmgfw.efi")
         _put(f"{d}/EFI/Boot/bootx64.efi")
-        hive("/tmp/h", bcd_tree(device(WIN, DISK), "\\Windows\\system32\\winload.efi"))
-        sh("cp", "/tmp/h", f"{d}/EFI/Microsoft/Boot/BCD")
+        hive(TMP, bcd_tree(device(WIN, DISK), "\\Windows\\system32\\winload.efi"))
+        sh("cp", TMP, f"{d}/EFI/Microsoft/Boot/BCD")
     with img.mounted(3) as d:
         _windows(d)
 
@@ -109,7 +152,7 @@ def make_bios(path):
     with img.mounted(1) as d:
         _put(f"{d}/bootmgr")
         os.makedirs(f"{d}/Boot")
-        hive("/tmp/h", bcd_tree(device(start=img.parts()[2].start, signature=SIGNATURE), "\\Windows\\system32\\winload.exe"))
-        sh("cp", "/tmp/h", f"{d}/Boot/BCD")
+        hive(TMP, bcd_tree(device(start=img.parts()[2].start, signature=SIGNATURE), "\\Windows\\system32\\winload.exe"))
+        sh("cp", TMP, f"{d}/Boot/BCD")
     with img.mounted(2) as d:
         _windows(d)

@@ -62,11 +62,11 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def files(path):
+def files(path, keys=None):
     """{(partition start, file): content hash} of everything that can be opened."""
     from revive.runner import Runner
     from revive.storage import Storage
-    st, out = Storage(Runner(), [path]), {}
+    st, out = Storage(Runner(), [path], keys=keys), {}
     try:
         st.discover()
         st.mount_all()

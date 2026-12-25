@@ -23,14 +23,6 @@ CASES = ["three-faults-at-once-uefi", "mbr-code-zeroed", "superblock-hides-missi
 WINDOWS = ["regback-system-garbage-uefi"]        # stand-in without Windows' own files: can't be started
 
 
-@pytest.fixture
-def stick(iso, tmp_path):
-    path = str(tmp_path / "stick.img")
-    shutil.copy(iso, path)
-    os.truncate(path, os.path.getsize(path) + (1 << 30))        # room for the undo backup
-    return path
-
-
 def broken(name, tmp_path):
     if not os.path.exists(f"{DIR}/{name}.raw"):
         pytest.skip(f"{name} isn't built")

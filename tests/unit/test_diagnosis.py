@@ -141,7 +141,7 @@ def cpio(name=b"TRAILER!!!", data=b""):
 
 @pytest.mark.parametrize("blob,expected", [
     (cpio(b"a", b"hello") + cpio(), ""), (cpio(b"a", b"hello"), "is cut short"), (b"", "is empty"),
-    (cpio() + b"\0" * 512 + gzip.compress(b"x" * 9999), ""), (cpio() + gzip.compress(b"x" * 9999)[:-9], "is cut short"),
+    (cpio() + b"\0" * 512 + gzip.compress(b"x" * 9999, mtime=0), ""), (cpio() + gzip.compress(b"x" * 9999, mtime=0)[:-9], "is cut short"),
     (b"not an archive", "doesn't start like a startup image"), (b"\0" * 4096, "contains only zeros"),
 ])
 def test_initrd(blob, expected):

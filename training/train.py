@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Fine-tunes a base model on generate.py's examples and saves it with the changes merged in.
 
-    train.py BASE_FOLDER TRAIN.jsonl OUT_FOLDER [--epochs 1] [--rank 16]
+    train.py BASE_FOLDER TRAIN.jsonl OUT_FOLDER [--epochs 1] [--rank 16] [--val VAL.jsonl ...]
 
 LoRA: the original weights stay fixed, two small matrices per layer learn. Only the answers
-count for the loss, not the questions. Needs PyTorch, transformers and a GPU with 12 GB.
+count for the loss, not the questions. With --val the model answers those questions --looks times
+during the training, and the state that did best is the one that is saved. Needs PyTorch, transformers and a GPU with 12 GB.
 Then: convert_hf_to_gguf.py OUT_FOLDER, llama-quantize ... Q4_K_M (see docs/ai.md).
 """
 import argparse
@@ -66,6 +67,31 @@ def batches(data, size, pad):
         yield ids.cuda(), lab.cuda(), mask.cuda()
 
 
+@torch.no_grad()
+def exam(model, tok, rows, size=12):
+    """Share of right causes, free answers without llama.cpp's grammar or ai.py's policy."""
+    model.eval()
+    model.config.use_cache = True
+    tok.padding_side, right = "left", []
+    order = sorted(rows, key=lambda r: len(r["messages"][1]["content"]))
+    for i in range(0, len(order), size):
+        part = order[i:i + size]
+        ask = [tok.apply_chat_template(r["messages"][:2], tokenize=False, add_generation_prompt=True, enable_thinking=False) for r in part]
+        x = tok(ask, return_tensors="pt", padding=True, add_special_tokens=False).to("cuda")
+        y = model.generate(**x, max_new_tokens=110, do_sample=False, pad_token_id=tok.pad_token_id or 0)
+        for r, text in zip(part, tok.batch_decode(y[:, x["input_ids"].shape[1]:], skip_special_tokens=True)):
+            try:
+                got = json.loads(text)["cause_id"]
+            except (ValueError, KeyError, TypeError):
+                got = ""
+            right.append((got in r.get("expect", [r["cause"]]), r["cause"] == "unknown"))
+    model.config.use_cache = False
+    model.train()
+    torch.cuda.empty_cache()
+    unknown = [ok for ok, u in right if u]
+    return sum(ok for ok, _ in right) / len(right), f"{sum(unknown)}/{len(unknown)}"
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("base"), p.add_argument("data"), p.add_argument("out")
@@ -75,22 +101,35 @@ def main():
     p.add_argument("--batch", type=int, default=2)
     p.add_argument("--accumulate", type=int, default=4)
     p.add_argument("--limit", type=int)
-    p.add_argument("--save-memory", action="store_true", help="5 GB instead of 14; faster too if the card would run full")
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--val", nargs="*", default=[])
+    p.add_argument("--looks", type=int, default=4)
+    p.add_argument("--save-memory", action="store_true", help="about 8 GB instead of 14; faster too if the card would run full")
+    p.add_argument("--memory", type=float, default=12, help="GB of the card PyTorch may hold; without a limit it keeps freed memory and spills into slow main memory")
     a = p.parse_args()
-    random.seed(1), torch.manual_seed(1)
+    random.seed(a.seed), torch.manual_seed(a.seed)
+    torch.cuda.set_per_process_memory_fraction(min(a.memory * 2**30 / torch.cuda.get_device_properties(0).total_memory, 1.0))
     tok = AutoTokenizer.from_pretrained(a.base, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(a.base, dtype=torch.bfloat16, local_files_only=True, attn_implementation="sdpa").cuda()
     model.requires_grad_(False)
     swap(model, lambda n, m: Lora(m, a.rank, 2.0) if n in TARGETS and isinstance(m, nn.Linear) else None)
     if a.save_memory:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        for layer in model.model.layers[::4]:                 # every fourth layer keeps its values: less to work out twice
+            layer.gradient_checkpointing = False
     model.config.use_cache = False
     model.train()
     params = [x for x in model.parameters() if x.requires_grad]
     print(f"{sum(x.numel() for x in params) / 1e6:.1f} M parameters learn", flush=True)
     with open(a.data, encoding="utf-8") as f:
         data = [encode(tok, json.loads(line)) for line in f][:a.limit]
+    exams = {}
+    for path in a.val:
+        with open(path, encoding="utf-8") as f:
+            exams[path] = [json.loads(line) for line in f]
+    best, kept = -1.0, None
     steps = a.epochs * len(data) // (a.batch * a.accumulate)
+    looks = {round(steps * (i + 1) / a.looks) for i in range(a.looks)} if exams else set()
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.01)
     plan = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min((s + 1) / 20, 0.5 * (1 + math.cos(math.pi * min(s / max(steps, 1), 1))) + 0.02))
     scale = getattr(model.config, "logits_scaling", 1.0)      # Granite
@@ -108,8 +147,19 @@ def main():
                 step += 1
                 if step % 25 == 0:
                     print(f"step {step}/{steps} loss {total / (25 * a.accumulate):.4f} {time.time() - start:.0f} s "
-                          f"{torch.cuda.max_memory_allocated() / 2**30:.1f} GB", flush=True)
+                          f"{torch.cuda.max_memory_allocated() / 2**30:.1f} GB, held {torch.cuda.memory_reserved() / 2**30:.1f}", flush=True)
                     total = 0.0
+                if step in looks:
+                    marks = {path: exam(model, tok, rows) for path, rows in exams.items()}
+                    mean = sum(m for m, _ in marks.values()) / len(marks)
+                    print(f"step {step}: " + ", ".join(f"{path} {m:.1%} right, unknown {u}" for path, (m, u) in marks.items())
+                          + f", mean {mean:.1%}" + (" (best so far)" if mean > best else ""), flush=True)
+                    if mean > best:
+                        best, kept = mean, [x.detach().cpu().clone() for x in params]
+    if kept:
+        with torch.no_grad():
+            for x, y in zip(params, kept):
+                x.copy_(y)
     swap(model, lambda n, m: m.merged() if isinstance(m, Lora) else None)
     model.config.use_cache = True
     model.save_pretrained(a.out, safe_serialization=True)

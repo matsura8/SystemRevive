@@ -7,7 +7,7 @@ import re
 import struct
 from typing import Dict
 
-from revive.checks.windows import SYS32, Hive
+from revive.checks.windows import SYS32, Hive, hivex_open
 from revive.repair import Cannot, Context, playbook
 
 CONFIG = f"{SYS32}/config"
@@ -31,7 +31,6 @@ def _replace(ctx: Context, root, rel: str, data: bytes) -> None:
 
 @playbook("win.driver.enable", "Turn a needed Windows driver back on", 2)
 def enable_driver(ctx, f):
-    import hivex
     names = sorted({m for source, _ in f.evidence for m in re.findall(r"Services\\([\w-]+)", source)})
     rel = f"{CONFIG}/SYSTEM"
     done = []
@@ -44,7 +43,7 @@ def enable_driver(ctx, f):
             out.write(root.read(rel, 512 << 20))
         view = Hive(copy)
         current = view.get(view.node("Select"), "Current") or 1
-        h = hivex.Hivex(copy, write=True)
+        h = hivex_open(copy, write=True)
         services = h.root()
         for key in (f"ControlSet{current:03d}", "Services"):
             services = h.node_get_child(services, key)

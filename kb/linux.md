@@ -178,7 +178,7 @@ The NVMe drive stopped answering. Reseat it, update its firmware, and back up. S
 ## No space left on device
 seen: No space left on device | cannot write: No space left on device | gzip: stdout: No space left on device
 cause: fs.full, linux.initramfs.damaged, linux.packages.unfinished
-The drive or /boot is full. If this happened during an update, the new startup image or kernel is probably cut short.
+The drive or /boot is full. If this happened during an update, the new startup image or kernel is probably cut short. With space still free, the drive has run out of file entries (inodes), usually through a folder with masses of tiny files.
 
 ## dpkg was interrupted
 seen: dpkg was interrupted, you must manually run 'dpkg --configure -a' | dpkg: error processing package | Errors were encountered while processing

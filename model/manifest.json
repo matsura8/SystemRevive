@@ -3,14 +3,14 @@
  "editions": {
   "standard": {
    "standard": "qwen3.5-4b",
-   "lite": "systemrevive-lite-1"
+   "lite": "systemrevive-lite-2"
   },
   "libre": {
    "standard": "qwen3.5-4b",
-   "lite": "systemrevive-lite-1"
+   "lite": "systemrevive-lite-2"
   },
   "lite": {
-   "lite": "systemrevive-lite-1"
+   "lite": "systemrevive-lite-2"
   }
  },
  "models": {
@@ -86,6 +86,16 @@
    "base": "ibm-granite/granite-4.0-1b",
    "base_revision": "6a7381ba1f54d684ff508d991aeb7dc580157103",
    "changes": "Changed by the SystemRevive project: fine-tuned (LoRA, merged) on 2400 examples from training/generate.py --count 4000 --seed 11, one epoch",
+   "fallback": "granite-4.0-1b"
+  },
+  "systemrevive-lite-2": {
+   "file": "systemrevive-lite-2-Q4_K_M.gguf",
+   "size": 1023651456,
+   "sha256": "1aa23438ce59b29de9d22abb0669e568a17aad3a705ac4a6f8ab09318b3a0ba6",
+   "license": "Apache-2.0",
+   "base": "ibm-granite/granite-4.0-1b",
+   "base_revision": "6a7381ba1f54d684ff508d991aeb7dc580157103",
+   "changes": "Changed by the SystemRevive project: fine-tuned (LoRA, merged) on 4600 examples from training/generate.py --count 4600 --seed 12 --unknown 0.45, one epoch. Part of the examples are excerpts from Super User, Ask Ubuntu and Unix & Linux Stack Exchange (CC BY-SA 2.5, 3.0, 4.0) and Microsoft support articles (CC BY 4.0); pages and authors are listed in training/stories/forum.jsonl",
    "fallback": "granite-4.0-1b"
   }
  }

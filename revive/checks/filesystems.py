@@ -12,6 +12,9 @@ def check_unmounted(scan) -> None:
     for v in scan.storage.volumes:
         fs, name = v.fs, v.describe()
         is_esp = bool(v.part and v.part.is_esp)
+        if v.crypt and v.crypt.opened:
+            scan.notes.append(f"{v.name} is encrypted with {v.crypt.name} and was opened for reading only"
+                              + (": its protection is paused, so no key was needed." if v.crypt.free else " with your key."))
         if fs.damaged:
             cause = "uefi.esp.damaged" if is_esp else "fs.superblock_damaged"
             where = f", backup found at byte {fs.flags['backup_at']}" if "backup_at" in fs.flags else ""
@@ -29,8 +32,12 @@ def check_unmounted(scan) -> None:
                          [(f"{v.name} on disk", f"partition type {v.part.type}, no known file system")],
                          0.5 if blank else 0.8, volume=v)
         elif fs.type in ("luks", "bitlocker"):
-            scan.add("fs.locked", name, "Encrypted with " + ("BitLocker." if fs.type == "bitlocker" else "LUKS."),
+            c = v.crypt
+            proof = [("Recovery key ID", k) for k in c.key_ids[:3]] if c else []       # which key to look for
+            scan.add("fs.locked", name, "Encrypted with " + ("BitLocker." if fs.type == "bitlocker" else "LUKS."), proof,
                      volume=v, confidence=1.0)
+            if c and c.problem:
+                scan.notes.append(f"{v.name} wasn't unlocked: {c.problem}.")
         elif fs.type.startswith("ext"):
             _ext(scan, v)
         elif fs.type == "xfs":

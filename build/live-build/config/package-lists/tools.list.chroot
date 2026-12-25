@@ -38,6 +38,10 @@ wimtools
 libvshadow-utils
 python3-evtx
 
+# Malware scan (only reports; the signatures aren't included, see docs/malware.md)
+clamav
+clamav-base
+
 # Imaging and recovery
 gddrescue
 partclone

@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import re
 import struct
-import time
 import uuid
 from typing import Dict, List, Optional, Tuple
 
 from revive import ptable
-from revive.causes import STOP_CODES
+from revive.checks import winclues
 from revive.checks.filesystems import check_space
 from revive.scan import System
 from revive.storage import Root
@@ -22,17 +21,26 @@ CORE_DRIVERS = ("disk", "partmgr", "volmgr", "mountmgr", "volume", "pci", "ACPI"
 CONTROLLERS = {"nvme": ("stornvme",), "ahci": ("storahci", "iaStorAC", "iaStorA", "iaStorV", "amd_sata"),
                "vmd": ("iaStorVD", "iaStorAC", "vmd"), "hv_storvsc": ("storvsc",), "virtio_blk": ("viostor",),
                "virtio_scsi": ("vioscsi",), "ata_piix": ("intelide", "atapi")}
-EVENT_SECONDS = 12
 
 
 # --- registry files --------------------------------------------------------------
+
+def hivex_open(path: str, **how):
+    """hivex.Hivex, without its complaint on the console when a file can't be opened."""
+    import hivex
+
+    class Quiet(hivex.Hivex):
+        def __del__(self):
+            if hasattr(self, "_o"):
+                super().__del__()
+    return Quiet(path, **how)
+
 
 class Hive:
     """Small read-only wrapper around hivex."""
 
     def __init__(self, path: str):
-        import hivex
-        self.h = hivex.Hivex(path)
+        self.h = hivex_open(path)
 
     def node(self, *keys: str) -> Optional[int]:
         n = self.h.root()
@@ -58,6 +66,10 @@ class Hive:
                     return [s for s in data.decode("utf-16-le", "replace").split("\0") if s]
                 return data
         return None
+
+
+    def values(self, node: Optional[int]) -> Dict[str, object]:
+        return {name: self.get(node, name) for name in (self.h.value_key(v) for v in self.h.node_values(node))} if node else {}
 
 
 def open_hive(root: Root, rel: str) -> Tuple[Optional[Hive], str]:
@@ -118,7 +130,7 @@ def read_bcd(hive: Hive) -> Tuple[Optional[dict], str]:
         kind, elements = table.get(str(guid).lower(), (None, {}))
         if kind == 0x10200003:
             return {"osdevice": elements.get("21000001"), "path": elements.get("12000002"),
-                    "name": elements.get("12000004") or "Windows"}, ""
+                    "name": elements.get("12000004") or "Windows", "safe_mode": elements.get("25000080")}, ""
     return None, "has no entry for Windows"
 
 
@@ -131,11 +143,10 @@ def check(scan) -> None:
             if s.disk and s.disk.table.kind != "none":
                 s.needs_uefi = s.disk.table.kind == "gpt"
             scan.systems.append(s)
-            _check_registry(scan, s)
+            opened = _check_registry(scan, s)
             _check_files(scan, s)
             _check_state(scan, s)
-            _check_crashes(scan, s)
-            _check_events(scan, s)
+            winclues.check(scan, s, *opened)
             check_space(scan, s, "The main drive", v, 1 << 30)
     systems = [s for s in scan.systems if s.kind == "windows"]
     for s in systems:
@@ -155,7 +166,8 @@ def check(scan) -> None:
                 break
 
 
-def _check_registry(scan, s) -> None:
+def _check_registry(scan, s):
+    """(SOFTWARE, SYSTEM, path of its Control key, node of its services); None for what can't be used."""
     root, v = s.root, s.volume
     soft, problem = open_hive(root, f"{SYS32}/config/SOFTWARE")
     if problem:
@@ -174,14 +186,15 @@ def _check_registry(scan, s) -> None:
     if problem:
         scan.add("win.registry.damaged", s.name, f"The SYSTEM registry file {problem}.",
                  [(f"\\{SYS32}\\config\\SYSTEM".replace("/", "\\"), problem)], 0.95, volume=v)
-        return
+        return soft, None, None, None
     current = system.get(system.node("Select"), "Current")
     services = system.node(f"ControlSet{current or 1:03d}", "Services")
     if not services:
         scan.add("win.registry.damaged", s.name, "The SYSTEM registry file has no list of drivers.",
                  [("SYSTEM hive", f"ControlSet{current or 1:03d}\\Services missing")], 0.95, volume=v)
-        return
+        return soft, None, None, None
     _check_drivers(scan, s, system, services)
+    return soft, system, (f"ControlSet{current or 1:03d}", "Control"), services
 
 
 def _check_drivers(scan, s, hive, services) -> None:
@@ -269,6 +282,8 @@ def _check_boot(scan, s, disk, uefi, several: bool) -> None:
         scan.add("win.bcd.damaged", name, f"{dos(store)} {problem}.", [(dos(store), problem)], 0.95, volume=boot)
         return
 
+    if entry["safe_mode"] is not None:
+        scan.add("win.safe_mode_stuck", name, "", [(dos(store), f"entry {entry['name']}: safeboot is set")], 0.9, volume=boot)
     target = parse_device(entry["osdevice"]) if isinstance(entry["osdevice"], bytes) else None
     home = s.volume if s else None
     if target:
@@ -323,72 +338,3 @@ def _mtime(root: Root, rel: str) -> float:
         return os.stat(root.resolve(rel) or "").st_mtime
     except OSError:
         return 0
-
-
-def _check_crashes(scan, s) -> None:
-    root = s.root
-    files = [f"Windows/Minidump/{n}" for n in root.list("Windows/Minidump") if n.lower().endswith(".dmp")]
-    files = [f for f in files + ["Windows/MEMORY.DMP"] if _mtime(root, f)]
-    # "Recent" is measured against when Windows last ran, not against today.
-    last_run = max([_mtime(root, f"{SYS32}/config/SYSTEM"), _mtime(root, f"{SYS32}/winevt/Logs/System.evtx")]
-                   + [_mtime(root, f) for f in files])
-    found: Dict[int, List[str]] = {}
-    for f in sorted(files, key=lambda f: -_mtime(root, f))[:20]:
-        code = bugcheck(root.read(f, 64) or b"")
-        if code is not None and last_run - _mtime(root, f) < 30 * 86400:
-            day = time.strftime("%Y-%m-%d", time.gmtime(_mtime(root, f)))
-            found.setdefault(code, []).append(f"{day} {f.rsplit('/', 1)[-1]}")
-    for code, seen in found.items():
-        label, points_to = STOP_CODES.get(code, ("", ""))
-        scan.add("win.bugcheck", f"{s.name}, stop code 0x{code:08X}",
-                 f"{label or 'Unknown code'}, seen {len(seen)} time{'s' if len(seen) > 1 else ''}."
-                 + (f" This usually points to {points_to}." if points_to else ""),
-                 [("crash dumps", "\n".join(seen[:5]))], 0.8, volume=s.volume)
-
-
-def _check_events(scan, s) -> None:
-    path = s.root.resolve(f"{SYS32}/winevt/Logs/System.evtx")
-    size = s.root.size(f"{SYS32}/winevt/Logs/System.evtx")
-    if not path or not size:
-        return
-    disk, hardware = [], []
-    try:
-        for provider, event, when in recent_events(path, EVENT_SECONDS):
-            line = f"{when} {provider} event {event}"
-            if (provider.lower(), event) in (("disk", 7), ("disk", 51), ("disk", 153), ("ntfs", 55),
-                                             ("microsoft-windows-ntfs", 55), ("disk", 11)):
-                disk.append(line)
-            elif provider == "Microsoft-Windows-WHEA-Logger" and event in (1, 18, 20, 46, 47):
-                hardware.append(line)
-    except Exception as exc:                 # a damaged log must not stop the other checks
-        scan.notes.append(f"The Windows event log couldn't be read completely ({type(exc).__name__}).")
-    if disk:
-        scan.add("hw.windows_disk_errors", s.name, f"{len(disk)} disk errors among the latest events.",
-                 [("System event log", "\n".join(disk[:5]))], 0.7, volume=s.volume)
-    if hardware:
-        scan.add("hw.windows_hw_errors", s.name, f"{len(hardware)} hardware errors among the latest events.",
-                 [("System event log", "\n".join(hardware[:5]))], 0.7, volume=s.volume)
-
-
-def recent_events(path: str, seconds: float):
-    """(provider, event id, time) from the newest 64 KB blocks backwards."""
-    import mmap
-
-    from Evtx.Evtx import ChunkHeader
-    stop = time.monotonic() + seconds
-    with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
-        if buf[:8] != b"ElfFile\0":
-            return
-        chunks = []
-        for off in range(4096, len(buf) - 65535, 65536):
-            if buf[off:off + 8] == b"ElfChnk\0":
-                chunks.append((struct.unpack_from("<Q", buf, off + 32)[0], off))   # last record number
-        for _, off in sorted(chunks, reverse=True):
-            for record in ChunkHeader(buf, off).records():
-                if time.monotonic() > stop:
-                    return
-                xml = record.xml()
-                p = re.search(r'<Provider Name="([^"]*)"', xml)
-                e = re.search(r"<EventID[^>]*>(\d+)<", xml)
-                if p and e:
-                    yield p.group(1), int(e.group(1)), str(record.timestamp())[:19]

@@ -115,6 +115,7 @@ def serial_lines(data: Dict) -> List[str]:
     lines += [f"REVIVE-REFUSED: id={f['id']}" for f in r.get("failed", [])]
     lines += [f"REVIVE-FINDING: id={f['id']} severity={f['severity']} confidence={f['confidence']}"
              for f in data["findings"]]
+    lines += [f"REVIVE-NOTE: {n}"[:300] for n in data["notes"][:10]]
     ai = data.get("ai")
     if ai:
         top = ai["hypotheses"][0]["cause_id"] if ai["hypotheses"] else "unknown"

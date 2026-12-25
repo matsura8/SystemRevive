@@ -17,8 +17,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
 import winfix                                          # noqa: E402
+import winmade                                         # noqa: E402
 from disk import Image, loop_nodes, sh                 # noqa: E402
 from regf import build as hive                         # noqa: E402
+from winfix import TMP                                 # noqa: E402
 
 MISSING = "deadbeef-0000-4000-8000-000000000000"
 
@@ -347,15 +349,15 @@ def _(d, boot):
 
 @windows("bcd-no-windows-entry", "win.bcd.damaged", ("winuefi",), part="boot")
 def _(d, boot):
-    hive("/tmp/h", winfix.bcd_tree(b"", "", with_entry=False))
-    sh("cp", "/tmp/h", f"{d}/{boot}/BCD")
+    hive(TMP, winfix.bcd_tree(b"", "", with_entry=False))
+    sh("cp", TMP, f"{d}/{boot}/BCD")
 
 
 @windows("bcd-wrong-partition", "win.bcd.wrong_device", part="boot")
 def _(d, boot):
     wrong = winfix.device(MISSING, winfix.DISK) if "EFI" in boot else winfix.device(start=777 << 20, signature=winfix.SIGNATURE)
-    hive("/tmp/h", winfix.bcd_tree(wrong, "\\Windows\\system32\\winload.efi"))
-    sh("cp", "/tmp/h", f"{d}/{boot}/BCD")
+    hive(TMP, winfix.bcd_tree(wrong, "\\Windows\\system32\\winload.efi"))
+    sh("cp", TMP, f"{d}/{boot}/BCD")
 
 
 @windows("bootmgfw-missing", "win.bootmgr.missing", ("winuefi",), part="boot")
@@ -404,8 +406,8 @@ def _(d, boot):
 
 
 def _system(d, **changes):
-    hive("/tmp/h", winfix.system_tree(**changes))
-    sh("cp", "/tmp/h", f"{d}/Windows/System32/config/SYSTEM")
+    hive(TMP, winfix.system_tree(**changes))
+    sh("cp", TMP, f"{d}/Windows/System32/config/SYSTEM")
 
 
 @windows("ahci-driver-disabled", "win.driver.boot_disabled", ("winuefi",))
@@ -608,8 +610,8 @@ def _(img):
 
 @windows("loader-path-wrong", "win.loader.missing", ("winuefi",), part="boot")
 def _(d, boot):
-    hive("/tmp/h", winfix.bcd_tree(winfix.device(winfix.WIN, winfix.DISK), "\\Windows\\system32\\winloadx.efi"))
-    sh("cp", "/tmp/h", f"{d}/{boot}/BCD")
+    hive(TMP, winfix.bcd_tree(winfix.device(winfix.WIN, winfix.DISK), "\\Windows\\system32\\winloadx.efi"))
+    sh("cp", TMP, f"{d}/{boot}/BCD")
 
 
 @windows("system-hive-cut-short", "win.registry.damaged", ("winuefi",))
@@ -813,7 +815,202 @@ case("separate-boot-kernel-missing", "bios", "linux.kernel.missing", True)(
 case("separate-boot-grub-cfg-missing", "bios", "linux.grub.config_missing", True)(
     separate_boot(lambda d: os.unlink(f"{d}/boot/grub/grub.cfg")))
 
-THIRD = [c.id for c in CASES[[c.id for c in CASES].index("regback-system-garbage-uefi"):]]
+# --- fourth set: Windows beyond starting up ----------------------------------------------------
+CONFIG, LOGS = "Windows/System32/config", "Windows/System32/winevt/Logs"
+FOURTH_FROM = len(CASES)
+DEFENDER, UPDATES = "Microsoft-Windows-Windows Defender", "Microsoft-Windows-WindowsUpdateClient"
+
+
+def _software(d, **kw):
+    hive(TMP, winfix.software_tree(**kw))
+    sh("cp", TMP, f"{d}/{CONFIG}/SOFTWARE")
+
+
+def _events(d, *events, log="System"):
+    """events: (provider, id, level, seconds before the end, data)"""
+    new = [(p, i, level, winfix.NOW - ago, data) for p, i, level, ago, data in events]
+    old = winfix.healthy_events() if log == "System" else []
+    winfix._put(f"{d}/{LOGS}/{log}.evtx", winmade.event_log(sorted(old + new, key=lambda e: e[3])))
+
+
+@windows("core-file-bit-flipped", "win.system_files.damaged", ("winuefi",))
+def _(d, boot):
+    with open(f"{d}/Windows/System32/ntdll.dll", "r+b") as f:
+        f.seek(3000)
+        f.write(b"\x91")
+
+
+@windows("other-file-zeroed", "win.system_files.damaged", ("winbios",))
+def _(d, boot):
+    winfix._put(f"{d}/Windows/System32/shell32.dll", b"\0" * 8704)
+
+
+@windows("boot-driver-cut-short", "win.system_files.damaged", ("winuefi",))
+def _(d, boot):
+    sh("truncate", "-s", "4096", f"{d}/Windows/System32/drivers/volsnap.sys")
+
+
+@windows("sfc-gave-up", "win.system_files.damaged", ("winuefi",))
+def _(d, boot):
+    winfix._put(f"{d}/Windows/Logs/CBS/CBS.log",
+                b'2026-09-20 10:11:12, Info                  CSI    00000220 [SR] Cannot repair member file [l:12]"comctl32.dll" of '
+                b"Microsoft.Windows.Common-Controls, version 6.0.26100.1, arch amd64 in the store, hash mismatch\r\n")
+
+
+@windows("store-damaged", "win.component_store.damaged", ("winuefi",))
+def _(d, boot):
+    winfix._put(f"{d}/Windows/Logs/CBS/CBS.log", b"2026-09-20 10:11:12, Error                 CBS    Failed to pin deployment "
+                                                 b"[HRESULT = 0x80073712 - ERROR_SXS_COMPONENT_STORE_CORRUPT]\r\n")
+
+
+@windows("essential-driver-file-gone", "win.driver.file_missing", ("winuefi",))
+def _(d, boot):
+    os.unlink(f"{d}/Windows/System32/drivers/volsnap.sys")
+
+
+@windows("removed-antivirus-left-a-driver", "win.driver.file_missing", ("winbios",))
+def _(d, boot):
+    _system(d, extra={"oldav": {"@Start": 1, "@Type": 2, "@ErrorControl": 1, "@ImagePath": "system32\\drivers\\oldav.sys"}})
+
+
+@windows("disk-filter-gone", "win.driver.filter_broken", ("winuefi",))
+def _(d, boot):
+    _system(d, control={"Class": {winfix.CLASS: {"@UpperFilters": ["partmgr", "snapman"]}}})
+
+
+@windows("userinit-gone", "win.signin.settings", ("winuefi",))
+def _(d, boot):
+    _software(d, logon={"@Userinit": "C:\\Windows\\system32\\userinlt.exe,"})
+
+
+@windows("shell-replaced", "win.signin.settings", ("winbios",))
+def _(d, boot):
+    winfix._put(f"{d}/ProgramData/svc/shell.exe", winmade.program("x", "Nobody"))
+    _software(d, logon={"@Shell": "C:\\ProgramData\\svc\\shell.exe"})
+
+
+@windows("csrss-entry-lost", "win.session.settings", ("winuefi",))
+def _(d, boot):
+    _system(d, control={"Session Manager": {"SubSystems": {"@Windows": ""}}})
+
+
+@windows("rpc-service-off", "win.service.disabled", ("winuefi",))
+def _(d, boot):
+    _system(d, extra={"RpcSs": {"@Start": 4, "@Type": 32, "@ErrorControl": 1}})
+
+
+@windows("sam-zeroed", "win.registry.partly_damaged", ("winuefi",))
+def _(d, boot):
+    winfix._put(f"{d}/{CONFIG}/SAM", b"\0" * 8192)
+
+
+@windows("programs-do-not-open", "win.exe_association", ("winuefi",))
+def _(d, boot):
+    _software(d, exe='"C:\\Users\\Kim\\av.exe" "%1" %*')
+
+
+@windows("setup-never-finished", "win.setup_unfinished", ("winuefi",))
+def _(d, boot):
+    _system(d, setup={"@SystemSetupInProgress": 1, "@SetupType": 2, "@CmdLine": "oobe\\windeploy.exe"})
+
+
+@windows("safe-mode-stuck", "win.safe_mode_stuck", ("winuefi",), part="boot")
+def _(d, boot):
+    tree = winfix.bcd_tree(winfix.device(winfix.WIN, winfix.DISK), "\\Windows\\system32\\winload.efi")
+    tree["Objects"][winfix.LOADER]["Elements"]["25000080"] = {"@Element": b"\0" * 8}
+    hive(TMP, tree)
+    sh("cp", TMP, f"{d}/{boot}/BCD")
+
+
+@windows("profile-zeroed", "win.profile.damaged", ("winuefi",))
+def _(d, boot):
+    winfix._put(f"{d}/Users/Kim/NTUSER.DAT", b"\0" * 8192)
+
+
+@windows("profile-set-aside", "win.profile.damaged", ("winbios",))
+def _(d, boot):
+    _software(d, profiles={winfix.SID + ".bak": {"@ProfileImagePath": "C:\\Users\\Kim"}})
+
+
+@windows("updates-fail", "win.update.failed", ("winuefi",))
+def _(d, boot):
+    _events(d, *[(UPDATES, 20, 2, n * 3600, {"errorCode": "0x800f0922", "updateTitle": "Cumulative Update KB5000002"}) for n in (30, 20, 10)])
+
+
+@windows("update-failed-then-worked", "", ("winuefi",))
+def _(d, boot):
+    title = {"updateTitle": "Cumulative Update KB5000002"}
+    _events(d, (UPDATES, 20, 2, 9000, {"errorCode": "0x800f0922", **title}), (UPDATES, 19, 4, 5000, title))
+
+
+@windows("disk-errors-in-log", "hw.windows_disk_errors", ("winuefi",))
+def _(d, boot):
+    _events(d, *[("disk", 7, 2, n * 60, {"0": "\\Device\\Harddisk0\\DR0"}) for n in range(1, 6)])
+
+
+@windows("power-keeps-failing", "win.unexpected_shutdowns", ("winuefi",))
+def _(d, boot):
+    _events(d, *[("Microsoft-Windows-Kernel-Power", 41, 1, n * 7200, {"BugcheckCode": "0", "PowerButtonTimestamp": "0"}) for n in range(1, 5)])
+
+
+@windows("registry-was-recovered", "win.registry.recovered", ("winuefi",))
+def _(d, boot):
+    _events(d, ("Microsoft-Windows-Kernel-General", 5, 2, 600, {"ExtraString": "\\SystemRoot\\System32\\Config\\SOFTWARE"}))
+
+
+@windows("crash-only-in-the-log", "win.bugcheck", ("winuefi",))
+def _(d, boot):
+    _events(d, ("Microsoft-Windows-WER-SystemErrorReporting", 1001, 2, 600,
+                {"param1": "0x00000133 (0x0000000000000001, 0x0000000000001e00, 0xfffff80000000000, 0x0000000000000000)"}))
+
+
+@windows("desktop-keeps-crashing", "win.app_crashing", ("winuefi",))
+def _(d, boot):
+    _events(d, *[("Application Error", 1000, 2, n * 60, {"AppName": "explorer.exe", "ModuleName": "badext64.dll"}) for n in range(1, 8)],
+            log="Application")
+
+
+@windows("defender-found-something", "mal.seen_by_windows", ("winuefi",))
+def _(d, boot):
+    what = {"Detection ID": "{A}", "Threat Name": "Trojan:Win32/Test", "Path": "file:_C:\\Users\\Kim\\x.exe"}
+    _events(d, (DEFENDER, 1116, 3, 900, what), (DEFENDER, 1118, 2, 800, {**what, "Error Code": "0x80508023"}), log=DEFENDER + "%4Operational")
+
+
+@windows("defender-removed-it", "", ("winuefi",))
+def _(d, boot):
+    what = {"Detection ID": "{A}", "Threat Name": "Trojan:Win32/Test"}
+    _events(d, (DEFENDER, 1116, 3, 900, what), (DEFENDER, 1117, 4, 800, {**what, "Error Code": "0x00000000"}), log=DEFENDER + "%4Operational")
+
+
+@windows("starts-from-temp", "mal.autostart", ("winuefi",))
+def _(d, boot):
+    _software(d, run={"@Updater": "C:\\Users\\Kim\\AppData\\Local\\Temp\\upd.exe -s"})
+
+
+@windows("security-sites-blocked", "mal.blocked_sites", ("winuefi",))
+def _(d, boot):
+    with open(f"{d}/Windows/System32/drivers/etc/hosts", "ab") as f:
+        f.write(b"127.0.0.1 www.malwarebytes.com\r\n127.0.0.1 update.microsoft.com\r\n")
+
+
+@windows("driver-crashes-windows", "win.driver.crashing", ("winuefi",), also=["win.bugcheck"])
+def _(d, boot):
+    drivers = [("ntoskrnl.exe", 0xFFFFF80000000000, 0x1000000), ("badnic.sys", 0xFFFFF80010000000, 0x20000)]
+    for i in (1, 2):
+        winfix._put(f"{d}/Windows/Minidump/12202{i}-1000-01.dmp", winmade.crash_dump(0xD1, (0, 2, 0, 0xFFFFF80010001234), drivers))
+    winfix._put(f"{d}/Windows/System32/drivers/badnic.sys", winmade.program("x", "Bad Networks Inc."))
+
+
+@windows("damaged-log-is-no-fault", "", ("winuefi",))
+def _(d, boot):
+    with open(f"{d}/{LOGS}/System.evtx", "r+b") as f:
+        f.seek(4096 + 700)
+        f.write(os.urandom(3000))
+
+
+FOURTH = [c.id for c in CASES[FOURTH_FROM:]]
+
+THIRD = [c.id for c in CASES[[c.id for c in CASES].index("regback-system-garbage-uefi"):] if c.id not in FOURTH]
 
 
 # What repairing must lead to: "auto" (also without asking) unless listed here.
@@ -838,6 +1035,7 @@ REPAIR = {
                      "ntoskrnl-missing-bios", "ntdll-empty", "update-pending", "bluescreen-7b", "ntfs-dirty",
                      "win-esp-formatted", "win-esp-destroyed", "bitlocker-bcd-missing", "loader-path-wrong",
                      "bcd-cut-short-uefi", "bcd-cut-short-bios", "bootmgfw-empty", "win-boot-partition-formatted"), "no"),
+    **{i: "no" for i in FOURTH},                 # these checks only report
 }
 
 

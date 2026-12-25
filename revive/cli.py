@@ -39,17 +39,51 @@ def _assistant(model: str = ""):
     return helper
 
 
+def _ask_keys(args: argparse.Namespace) -> dict:
+    """The keys of encrypted drives, asked for on the terminal or read from standard input, one line for each drive."""
+    import getpass
+
+    from revive.runner import Runner
+    from revive.storage import Storage
+    from revive.unlock import tidy
+
+    keys, st = {}, Storage(Runner(), args.image, keys={})
+    try:
+        st.discover()
+        for v in [v for v in st.volumes if v.crypt and not v.crypt.opened]:
+            c = v.crypt
+            what = f"{c.name} key for {v.describe()}" + (f", recovery key ID {c.key_ids[0]}" if c.key_ids else "")
+            typed = getpass.getpass(f"{what}: ") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\n")
+            if not typed:
+                continue
+            key, wrong = tidy(c.kind, typed)
+            wrong = wrong or st.try_key(v, key)
+            if wrong:
+                print(f"{v.name} stays locked: {wrong}", file=sys.stderr)
+            else:
+                keys[c.id] = key
+    finally:
+        st.close()
+    return keys
+
+
+def _scan(args: argparse.Namespace, say):
+    from revive.scan import Scan
+    malware = args.signatures if args.malware or args.signatures else None
+    return Scan(images=args.image, firmware=args.firmware, progress=say, thorough=args.thorough, malware=malware,
+                keys=_ask_keys(args) if args.unlock else {})
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     import os
 
     from revive import report
-    from revive.scan import Scan
 
     if os.geteuid() != 0:
         print("revive scan needs root (it opens disks read-only).", file=sys.stderr)
         return 2
     say = (lambda t: None) if args.quiet else (lambda t: print(f"{t} ...", file=sys.stderr, flush=True))
-    data = Scan(images=args.image, firmware=args.firmware, progress=say).run().to_dict()
+    data = _scan(args, say).run().to_dict()
     if args.ai or args.said:
         from revive import ai
         case = ai.from_scan(data, args.said)
@@ -86,7 +120,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
         return 2
     def say(text: str) -> None:
         print(f"{text} ...", file=sys.stderr, flush=True)
-    scan = Scan(images=args.image, firmware=args.firmware, progress=say).run()
+    scan = Scan(images=args.image, firmware=args.firmware, progress=say, keys=_ask_keys(args) if args.unlock else None).run()
     trial = repair.try_repairs(scan, max_risk=2 if args.yes and not args.allow_risky else 3, warnings=not args.critical_only,
                                progress=say)
     try:
@@ -211,12 +245,17 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--ai", action="store_true", help="also ask the AI on this stick what the evidence points to")
     c.add_argument("--said", default="", metavar="TEXT", help="what you saw or did, for the AI")
     c.add_argument("--model", default="", metavar="FILE", help="use this .gguf model instead (at your own risk)")
+    c.add_argument("--thorough", action="store_true", help="check every Windows program file, however long it takes")
+    c.add_argument("--unlock", action="store_true", help="ask for the keys of encrypted drives; they're opened for reading only")
+    c.add_argument("--malware", action="store_true", help="also look for known malware (needs signatures on the stick; only reports)")
+    c.add_argument("--signatures", default="", metavar="DIR", help="folder with ClamAV signatures, for --malware")
     c.add_argument("--quiet", action="store_true", help="don't show progress")
     c.set_defaults(func=_cmd_scan)
 
     r = sub.add_parser("repair", help="repair what the diagnosis finds; tried on a copy first, and can be undone")
     r.add_argument("--image", action="append", metavar="FILE", help="repair a disk image instead of this PC's disks")
     r.add_argument("--firmware", choices=("bios", "uefi"), help="how the PC starts (for --image)")
+    r.add_argument("--unlock", action="store_true", help="ask for the keys of encrypted drives and repair inside them too")
     r.add_argument("--trial", action="store_true", help="only try the repairs on a copy and show the result")
     r.add_argument("--yes", action="store_true", help="write without asking (never the risky ones)")
     r.add_argument("--allow-risky", action="store_true", help="with --yes: also those that need an explicit OK")

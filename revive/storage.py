@@ -5,16 +5,22 @@ anything on it is mounted, because "mount -o ro" alone still replays journals.
 """
 from __future__ import annotations
 
+import fcntl
 import glob
+import hashlib
 import os
 import re
+import secrets
 import stat
+import struct
 import tempfile
+import time
 from dataclasses import dataclass, field, replace
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from revive import fsprobe, ptable
-from revive.runner import Runner
+from revive.runner import Result, Runner
+from revive.unlock import Crypt, parse_dump, parse_table
 
 SAFE = "ro,nosuid,nodev,noexec"
 MOUNT_OPTS = {
@@ -156,7 +162,15 @@ class Volume:
     root: Optional[Root] = None
     mount_error: str = ""
     aliases: List[str] = field(default_factory=list)   # /dev/mapper names
+    crypt: Optional[Crypt] = None    # the encryption around it; once opened, dev and fs are what is inside
+    under: List[Crypt] = field(default_factory=list)   # the opened encryption it is reached through; several for LVM on many drives
     was_open: bool = False           # could be mounted (stays true after unmounting)
+    live: List[Tuple[int, int]] = field(default_factory=list)    # encrypted, LVM: places on the disk that change with use
+
+    @property
+    def behind(self) -> bool:
+        """Is it inside an encrypted drive?"""
+        return bool(self.under)
 
     @property
     def partuuid(self) -> str:
@@ -229,25 +243,62 @@ def _controller(name: str) -> Tuple[str, str]:
     return bus, driver
 
 
+def _number(dev: str) -> str:
+    try:
+        st = os.stat(dev)
+        return f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
+    except OSError:
+        return ""
+
+
+def read_only(dev: str) -> bool:
+    """Does the kernel refuse writes to this device?"""
+    try:
+        with open(dev, "rb") as f:
+            return struct.unpack("i", fcntl.ioctl(f, 0x125E, b"\0" * 4))[0] == 1       # BLKROGET
+    except OSError:
+        return False
+
+
+def key_problem(r: Result) -> str:
+    """Why cryptsetup didn't open a drive, in plain words."""
+    text = (r.err or r.out).strip()
+    if r.timed_out:
+        return "opening it took too long"
+    if "partially decrypted" in text:
+        return "it's only partly encrypted, for example because Windows hadn't finished; this can't be read here"
+    if "memory" in text.lower():
+        return "this PC has too little free memory to check the key"
+    if r.rc == 2 or not text or "No key available" in text:         # BitLocker drives often give no reason
+        return "this key doesn't fit"
+    return text.splitlines()[0][:200]
+
+
 class Storage:
     """Finds and opens what is on the disks. With `overlay` it looks at the
     trial copy of the disks instead; `writable` is for repairs on that copy."""
 
-    def __init__(self, runner: Runner, images: Optional[List[str]] = None, overlay=None, writable: bool = False):
+    def __init__(self, runner: Runner, images: Optional[List[str]] = None, overlay=None, writable: bool = False,
+                 keys: Optional[Dict[str, str]] = None, names: Optional[Dict[str, str]] = None):
+        """keys: for encrypted drives, by Crypt.id. None: leave them all locked, also those that need no key.
+        names: what an installed Linux calls its encrypted drives; its own tools look for them under that name."""
         assert overlay or not writable
         self.run = runner
         self.overlay = overlay
         self.writable = writable
         self.images = images or []
+        self.keys = keys
+        self.names = names or {}
+        self._bottom: Dict[str, int] = {}              # "major:minor" of a disk or partition -> where it starts on the disk
+        self._tables: Dict[str, list] = {}             # the same for what we opened -> what it's made of
         self.disks: List[Disk] = []
         self.volumes: List[Volume] = []
         self.boot_medium: str = ""        # disk SystemRevive runs from, "" if unknown
         self.notes: List[str] = []
-        self._loops: List[str] = []
         self._mounts: List[str] = []
-        self._vgs: List[tuple] = []
-        self._mds: List[str] = []
+        self._undo: List[Tuple[str, ...]] = []         # what closes the devices we opened, last one first
         self._dir = ""
+        self._closed = False
 
     # -- discovery --
 
@@ -261,7 +312,7 @@ class Storage:
                 if not r.ok:
                     raise RuntimeError(f"cannot open image {path}: {r.err.strip()}")
                 dev = r.out.strip()
-                self._loops.append(dev)
+                self._undo.append(("losetup", "-d", dev))
                 self.disks.append(Disk(os.path.basename(path), dev, os.path.getsize(path),
                                        bus="image", locked=True, path=os.path.abspath(path)))
         else:
@@ -271,7 +322,12 @@ class Storage:
             self._partitions(disk)
         self.volumes = [v for d in self.disks for v in d.volumes]
         self._raid()
+        self._unlock(list(self.volumes))
+        before = len(self.volumes)
         self._lvm()
+        self._unlock(self.volumes[before:])
+        if self.overlay:
+            self._find_live()
 
     def mount_all(self) -> None:
         for v in self.volumes:
@@ -307,11 +363,13 @@ class Storage:
             self.notes.append(f"{d.name} could not be locked read-only, so nothing on it was mounted.")
 
     def _partitions(self, d: Disk) -> None:
+        self._bottom[_number(d.dev)] = 0
         for p in d.table.parts:
             sep = "p" if d.name[-1:].isdigit() else ""
             name = f"{d.name}{sep}{p.number}" if d.bus != "image" else f"{d.name}:{p.number}"
             node = self._node(d, p)
             if node:
+                self._bottom[_number(node)] = p.start
                 d.volumes.append(Volume(name, node, p.size, fsprobe.probe(node), d, p))
         if not d.table.parts:
             fs = fsprobe.probe(d.dev)
@@ -332,7 +390,7 @@ class Storage:
                          "--sizelimit", str(size), d.dev)
         if not r.ok:
             return ""
-        self._loops.append(r.out.strip())
+        self._undo.append(("losetup", "-d", r.out.strip()))
         self.run.own(r.out.strip())
         return r.out.strip()
 
@@ -350,7 +408,7 @@ class Storage:
             node = os.path.realpath(md)
             if not r.ok or not os.path.exists(node):
                 continue
-            self._mds.append(node)
+            self._undo.append(("mdadm", "--stop", node))
             self.volumes.append(Volume(os.path.basename(node), node, self._size(node),
                                        fsprobe.probe(node), members[0].disk))
 
@@ -359,12 +417,15 @@ class Storage:
         if not pvs or not all(v.disk and v.disk.locked for v in pvs):
             return
         # Only our own disks: never touch volume groups of the running system.
-        only = ("--devices", ",".join(v.dev for v in pvs))
+        # And no hints: with a list of drives remembered from another moment, LVM can say there is nothing, without an error.
+        only = ("--nohints", "--devices", ",".join(v.dev for v in pvs))
         udev = "" if os.path.isdir("/run/udev/data") else " udev_sync=0 udev_rules=0"
         listing = ("--config", "activation{" + udev + "}") if udev else ()
         vgs = self.run.run("lvm", "vgs", *only, *listing, "--noheadings", "-o", "vg_name").out.split()
+        if not vgs:
+            self.notes.append(f"{', '.join(v.name for v in pvs)} belongs to LVM, but no volumes could be found on it.")
         for vg in vgs:
-            self._vgs.append((vg, only, listing))
+            self._undo.append(("lvm", "vgchange", "-an", *only, *listing, vg))
             locked = "" if self.writable else f'read_only_volume_list=["{vg}"]'
             self.run.run("lvm", "vgchange", "-ay", *only, "--config", f"activation{{{locked}{udev}}}", vg)
         out = self.run.run("lvm", "lvs", *only, *listing, "--noheadings", "--separator", "|",
@@ -375,7 +436,151 @@ class Storage:
                 continue
             self.run.own(path)
             self.volumes.append(Volume(f"{vg}/{lv}", path, self._size(path), fsprobe.probe(path),
-                                       pvs[0].disk, aliases=[path, f"/dev/{vg}/{lv}"]))
+                                       pvs[0].disk, aliases=[path, f"/dev/{vg}/{lv}"], under=[c for p in pvs for c in p.under]))
+
+    def _place(self, name: str) -> str:
+        if not self._dir:
+            os.makedirs("/run/revive", exist_ok=True)
+            self._dir = tempfile.mkdtemp(prefix="mnt-", dir="/run/revive")
+        where = os.path.join(self._dir, re.sub(r"[^\w.-]", "_", name))
+        os.makedirs(where, exist_ok=True)
+        return where
+
+    # -- encrypted drives --
+
+    def _unlock(self, volumes: List[Volume]) -> None:
+        for v in volumes:
+            if v.fs.type not in ("bitlocker", "luks"):
+                continue
+            v.crypt = c = Crypt(v.fs.type, v.fs.uuid)
+            if c.kind == "bitlocker":
+                r = self.run.run("cryptsetup", "bitlkDump", v.dev)
+                if r.ok:
+                    v.crypt = c = parse_dump(r.out)
+            c.id = c.id or v.name
+            if self.keys is None or not (v.disk and v.disk.locked):
+                continue
+            key = self.keys.get(c.id)
+            if c.free and self.writable:
+                continue
+            if c.free:
+                dev, c.problem = self._open_paused(v)
+            elif key:
+                dev, c.problem = self._open_with(v, key)
+            else:
+                continue
+            if not dev:
+                continue
+            if not self.writable and not read_only(dev):
+                c.problem = "it couldn't be locked against writing"
+                continue
+            if c.free:
+                c.only_read = "Its BitLocker protection is paused. SystemRevive only reads such drives."
+            else:
+                self._seal(v, dev)
+            c.opened = True
+            v.under = [*v.under, c]
+            v.dev, v.size, v.fs = dev, self._size(dev), fsprobe.probe(dev)
+
+    def _open_with(self, v: Volume, key: str) -> Tuple[str, str]:
+        """(device with the contents, or "", problem)"""
+        name = self.names.get(v.crypt.id, "") if self.writable else ""
+        named = bool(name) and not os.path.lexists(f"/dev/mapper/{name}")
+        if not named:
+            name = "revive-crypt-" + secrets.token_hex(4)
+        r = self.run.run("cryptsetup", "open", "--type", "bitlk" if v.crypt.kind == "bitlocker" else "luks",
+                         *(() if self.writable else ("--readonly",)), "--batch-mode", "--key-file=-", v.dev, name,
+                         secret=key, timeout=180)
+        if r.ok:
+            self._undo.append(("cryptsetup", "close", name))
+            dev = f"/dev/mapper/{name}"
+            self.run.own(dev)
+            v.aliases = [dev] if named else []       # LUKS on LVM: the old names are of the locked volume
+            return dev, ""
+        return "", key_problem(r)
+
+    def _table(self, dev: str) -> list:
+        number = _number(dev)
+        if number not in self._tables:
+            r = self.run.run("dmsetup", "table", os.path.basename(dev))
+            self._tables[number] = parse_table(r.out) if r.ok else []
+        return self._tables[number]
+
+    def _seal(self, v: Volume, dev: str) -> None:
+        """Checksum of the parts of the drive that hold no contents. A repair must leave them as they are."""
+        c, below, used = v.crypt, _number(v.dev), []
+        for _, n, kind, where, off in self._table(dev):
+            if kind == "crypt" and where == below:
+                used.append((off, off + n))
+            elif kind != "zero":
+                used = []
+                break
+        pos, digest, rest = 0, hashlib.sha256(), []
+        for start, end in sorted(used) + [(v.size, v.size)]:
+            if start > pos:
+                rest.append((pos, start - pos))
+            pos = max(pos, end)
+        if not used or sum(n for _, n in rest) > 256 << 20:
+            c.only_read = "Its encryption is set up in an unusual way. SystemRevive only reads such drives."
+            return
+        try:
+            with open(v.dev, "rb") as f:
+                for off, n in rest:
+                    f.seek(off)
+                    while n and (data := f.read(min(n, 4 << 20))):
+                        digest.update(data)
+                        n -= len(data)
+        except OSError:
+            c.only_read = "Its header can't be read completely."
+            return
+        c.seal = digest.hexdigest()
+
+    def on_disk(self, dev: str, off: int, n: int) -> List[Tuple[int, int]]:
+        """Where a piece of an opened drive lies on the disk; [] if that can't be told."""
+        def down(number: str, off: int, n: int) -> List[Tuple[int, int]]:
+            if number in self._bottom:
+                return [(self._bottom[number] + off, n)]
+            out = []
+            for start, length, kind, below, there in self._tables.get(number, []):
+                a, b = max(off, start), min(off + n, start + length)
+                if a < b and kind in ("crypt", "linear"):
+                    out += down(below, there + a - start, b - a)
+            return out
+        return down(_number(dev), off, n)
+
+    def _find_live(self) -> None:
+        """Encrypted and LVM volumes: where the disk changes as soon as a system uses them (for undo)."""
+        for v in self.volumes:
+            if not (v.crypt and v.crypt.opened or v.aliases) or v.fs.damaged or v.fs.type in ("", "lvm"):
+                continue
+            self._table(v.dev)
+            places = [(0, min(1 << 20, v.size))]
+            if v.fs.type == "ntfs":
+                try:
+                    places += fsprobe.ntfs_live_areas(v.dev, 0)
+                except (OSError, struct.error, IndexError):
+                    pass
+            v.live = [piece for off, n in places for piece in self.on_disk(v.dev, off, n)]
+
+    def _open_paused(self, v: Volume) -> Tuple[str, str]:
+        where = self._place(v.name + ".key-open")
+        r = self.run.run("dislocker", "-r", "-c", "-V", v.dev, "--", where)
+        if not r.ok:
+            return "", "its protection is paused, but it couldn't be opened"
+        self._undo.append(("umount", where))
+        r = self.run.run("losetup", "-r", "-f", "--show", os.path.join(where, "dislocker-file"))
+        if not r.ok:
+            return "", "its protection is paused, but it couldn't be opened"
+        self._undo.append(("losetup", "-d", r.out.strip()))
+        return r.out.strip(), ""
+
+    def try_key(self, v: Volume, key: str) -> str:
+        """Would this key open the drive? "" if so. Used right after typing, before everything is read again."""
+        if self._closed and (v.dev.startswith("/dev/loop") or not os.path.exists(v.dev)):
+            return ""                        # was opened in a roundabout way that is gone; the next scan will tell
+        r = self.run.run("cryptsetup", "open", "--type", "bitlk" if v.crypt.kind == "bitlocker" else "luks", "--readonly",
+                         "--test-passphrase", "--batch-mode", "--key-file=-", v.dev, secret=key, timeout=180)
+        return "" if r.ok else key_problem(r)
 
     @staticmethod
     def _size(dev: str) -> int:
@@ -391,11 +596,7 @@ class Storage:
         opts = MOUNT_OPTS.get(v.fs.type)
         if not opts or v.fs.damaged or not (v.disk and v.disk.locked):
             return
-        if not self._dir:
-            os.makedirs("/run/revive", exist_ok=True)
-            self._dir = tempfile.mkdtemp(prefix="mnt-", dir="/run/revive")
-        where = os.path.join(self._dir, re.sub(r"[^\w.-]", "_", v.name))
-        os.makedirs(where, exist_ok=True)
+        where = self._place(v.name)
         if v.fs.type == "ntfs":
             r = self.run.run("ntfs-3g", "-o", opts, v.dev, where)
         else:
@@ -417,13 +618,16 @@ class Storage:
 
     def close(self) -> None:
         self.unmount_all()
-        for vg, only, listing in self._vgs:
-            self.run.run("lvm", "vgchange", "-an", *only, *listing, vg)
-        for md in self._mds:
-            self.run.run("mdadm", "--stop", md)
-        for loop in reversed(self._loops):
-            self.run.run("losetup", "-d", loop)
-        self._vgs, self._mds, self._loops = [], [], []
+        for argv in reversed(self._undo):
+            ok = self.run.run(*argv).ok
+            for wait in {"lvm": (0.5,) * 20, "cryptsetup": (0.5,)}.get(argv[0], ()):       # cryptsetup waits by itself
+                if ok:                                # another program may still be letting go of it
+                    break
+                time.sleep(wait)
+                ok = self.run.run(*argv).ok
+            if not ok and argv[:2] == ("cryptsetup", "close"):
+                self.run.run("cryptsetup", "close", "--deferred", argv[2])       # as soon as it's no longer in use
+        self._undo, self._closed = [], True
 
     # -- lookups --
 

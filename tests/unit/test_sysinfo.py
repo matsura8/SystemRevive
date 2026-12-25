@@ -129,3 +129,28 @@ def test_mirror_to_serial_writes_only_named_consoles(uefi_root, tmp_path):
     mirror_to_serial(sysinfo.collect(str(uefi_root)), dev_root=str(dev))
     assert "REVIVE-STATUS: boot=ok" in (dev / "ttyS0").read_text()
     assert (dev / "ttyS1").read_text() == ""
+
+
+def test_serial_lines_survive_a_busy_port(monkeypatch):
+    """While the login prompt writes, the port says "try again" or takes only a part."""
+    from revive import console
+    got, answers = [], [BlockingIOError(), 3, BlockingIOError(), 2, 100]
+
+    def write(fd, data):
+        a = answers.pop(0)
+        if isinstance(a, OSError):
+            raise a
+        got.append(data[:a])
+        return len(data[:a])
+    monkeypatch.setattr(console.os, "write", write)
+    console._write_all(9, b"REVIVE-DIAG: done")
+    assert b"".join(got) == b"REVIVE-DIAG: done"
+
+
+def test_a_dead_serial_port_does_not_stop_the_diagnosis(monkeypatch):
+    from revive import console
+
+    def write(fd, data):
+        raise BlockingIOError()
+    monkeypatch.setattr(console.os, "write", write)
+    console._write_all(9, b"x", seconds=0.1)

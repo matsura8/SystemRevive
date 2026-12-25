@@ -33,4 +33,7 @@ for unit in smartmontools.service smartd.service mdmonitor.service \
   systemctl mask "$unit" >/dev/null 2>&1 || true
 done
 
+# --- The malware scanner never goes online by itself -----------------------------
+systemctl mask clamav-freshclam.service clamav-freshclam-once.timer clamav-freshclam-once.service >/dev/null 2>&1 || true
+
 update-initramfs -u -k all

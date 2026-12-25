@@ -32,6 +32,7 @@ class Article:
     seen: Tuple[str, ...] = ()
     causes: Tuple[str, ...] = ()
     body: str = ""
+    exact: bool = False                        # found by its codes and texts only, not by similar words
     score: float = field(default=0.0, compare=False)
 
 
@@ -51,19 +52,21 @@ def codes_in(text: str) -> List[int]:
 
 def parse(text: str) -> List[Article]:
     out = []
-    for block in re.split(r"^## ", text, flags=re.M)[1:]:
+    head, *blocks = re.split(r"^## ", text, flags=re.M)
+    exact = bool(re.search(r"^match: exact$", head, re.M))
+    for block in blocks:
         lines = block.strip().splitlines()
         meta, body = {}, []
         for line in lines[1:]:
             m = re.match(r"(codes|seen|cause):\s*(.*)$", line)
             if m and not body:
                 meta[m.group(1)] = m.group(2)
-            elif line.strip():
+            elif line.strip() and not line.startswith("source: "):        # credits, for readers of the file
                 body.append(line.strip())
         out.append(Article(
             lines[0].strip(), tuple(int(c, 16) for c in re.findall(r"0x([0-9a-fA-F]+)", meta.get("codes", ""))),
             tuple(s.strip() for s in meta.get("seen", "").split(" | ") if s.strip()),
-            tuple(c.strip() for c in meta.get("cause", "").split(",") if c.strip()), " ".join(body)))
+            tuple(c.strip() for c in meta.get("cause", "").split(",") if c.strip()), " ".join(body), exact))
     return out
 
 
@@ -76,7 +79,7 @@ def articles() -> Tuple[Article, ...]:
             with open(path, encoding="utf-8") as f:
                 out += parse(f.read())
     # Every cause is an article too, so nothing in the catalogue is left out.
-    out += [Article(c.title, (), c.symptoms, (c.id,), f"{c.why} {c.advice}") for c in CAUSES.values()]
+    out += [Article(c.title, (), c.symptoms, (c.id,), f"{c.why} {c.advice}") for c in CAUSES.values() if c.for_ai]
     return tuple(out)
 
 
@@ -88,7 +91,7 @@ def _index() -> sqlite3.Connection:
     db = sqlite3.connect(":memory:", check_same_thread=False)
     db.execute("CREATE VIRTUAL TABLE kb USING fts5(title, seen, body, tokenize='porter unicode61')")
     db.executemany("INSERT INTO kb(rowid, title, seen, body) VALUES (?,?,?,?)",
-                   [(i, a.title, " | ".join(a.seen), a.body) for i, a in enumerate(articles())])
+                   [(i, a.title, " | ".join(a.seen), a.body) for i, a in enumerate(articles()) if not a.exact])
     return db
 
 
@@ -122,7 +125,7 @@ def search(text: str, limit: int = 5) -> List[Article]:
     out = []
     for i, s in sorted(scores.items(), key=lambda x: -x[1])[:limit]:
         a = articles()[i]
-        out.append(Article(a.title, a.codes, a.seen, a.causes, a.body, round(s, 3)))
+        out.append(Article(a.title, a.codes, a.seen, a.causes, a.body, a.exact, round(s, 3)))
     return out
 
 

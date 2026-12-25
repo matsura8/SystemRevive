@@ -6,12 +6,14 @@ Linux boot failures and finds hardware faults. Free and open source (GPL-3.0-or-
 > **Status: Phase 3 (AI).** The ISO boots (UEFI with or without Secure Boot, and
 > legacy BIOS), explains what is wrong and repairs most Linux boot faults, damaged
 > partition tables and file systems. It tries repairs on a copy first and can undo them.
-> **Most Windows boot faults are only diagnosed so far**; repairing them is Phase 4. A
-> small AI on the stick, offline, weighs unclear cases and what you type; it never decides
-> about a repair. SystemRevive hasn't been tried on a complete Windows installation, on
-> failing hardware or on a real PC, so make a backup of anything you can't lose.
+> **Most Windows boot faults are only diagnosed so far**; repairing them is Phase 4.
+> It also reports damaged Windows files and registry entries, trouble in the event logs, crashes
+> and signs of malware, but doesn't repair those. A small AI on the stick, offline, weighs
+> unclear cases and what you type; it never decides about a repair. With their key, BitLocker and LUKS
+> drives can be examined and, as an experiment, repaired. SystemRevive hasn't been tried on a complete
+> Windows installation, on failing hardware or on a real PC, so make a backup of anything you can't lose.
 > See [docs/diagnosis.md](docs/diagnosis.md), [docs/repair.md](docs/repair.md),
-> [docs/ai.md](docs/ai.md) and [PLAN.md](PLAN.md).
+> [docs/malware.md](docs/malware.md), [docs/ai.md](docs/ai.md) and [PLAN.md](PLAN.md).
 
 ## Building
 

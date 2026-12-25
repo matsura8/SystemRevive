@@ -80,10 +80,12 @@ class Context:
     def __init__(self, overlay: Overlay, scan: Scan, step: Step):
         self.overlay, self.scan, self.step = overlay, scan, step
         self.run_tool = RepairRunner(overlay.devices)
-        self.storage = Storage(self.run_tool, overlay=overlay, writable=True)
+        names = {v.crypt.id: v.crypt.mapper for v in scan.unlocked() if v.crypt.mapper}
+        self.storage = Storage(self.run_tool, overlay=overlay, writable=True, keys=scan.keys, names=names)
         self.files: Dict[str, bytes] = {}               # old versions of changed settings files
         self.firmware: List[Tuple[str, ...]] = []       # boot entry changes, done after the disks
         self.firmware_only = False
+        self.private = False                            # something inside an encrypted drive was opened for writing
         self.tmp = tempfile.mkdtemp(prefix="step-", dir=overlay.dir)
 
     # -- telling the user --
@@ -99,6 +101,9 @@ class Context:
     # -- tools --
 
     def run(self, *argv: str, timeout: float = 900, ok: Tuple[int, ...] = (0,), what: str = "") -> Result:
+        if argv[0] in CHECKERS:
+            for dev in argv[1:]:
+                self.changing(dev)
         for wait in (0.5,) * 40 + (0,):              # these refuse, before doing anything, a drive that's in use
             r = self.run_tool.run(*argv, timeout=timeout)
             if r.ok or not wait or argv[0] not in CHECKERS or not re.search(r"in use|is mounted|busy", r.out + r.err):
@@ -130,9 +135,16 @@ class Context:
 
     def volume(self, name: str) -> Volume:
         v = next((v for v in self.storage.volumes if v.name == name), None)
-        if not v:
+        if not v or v.crypt and not v.crypt.opened and any(x.name == name for x in self.scan.unlocked()):
             raise Cannot("The partition can't be opened for repairs.")
         return v
+
+    def changing(self, dev: str) -> None:
+        """Called before a repair may write to a volume."""
+        if not self.private and any(v.behind and v.dev == dev for v in self.storage.volumes):
+            self.private = True
+            self.step.warnings.append("This changes data inside an encrypted drive. That's new in SystemRevive, so have a copy "
+                                      "of your important files and the drive's key at hand.")
 
     def read(self, dev: str, off: int, n: int) -> bytes:
         with open(dev, "rb", buffering=0) as f:
@@ -142,6 +154,7 @@ class Context:
     def write(self, dev: str, off: int, data: bytes) -> None:
         if os.path.realpath(dev) not in self.run_tool.devices:
             raise NotAllowed(f"{dev} is not part of the trial copy")
+        self.changing(dev)
         with open(dev, "r+b", buffering=0) as f:
             f.seek(off)
             if f.write(data) != len(data):
@@ -161,6 +174,8 @@ class Context:
     def mounted(self, v: Volume, write: bool = True, subvol: str = "") -> Iterator[Root]:
         where = tempfile.mkdtemp(prefix="vol-", dir=self.tmp)
         opts = "nosuid,nodev,noexec"
+        if write:
+            self.changing(v.dev)
         if v.fs.type == "ntfs":
             if write and Root_hibernated(self, v):
                 self.needs_ok("Windows is hibernated or used Fast Startup. Its saved session will be discarded: "
@@ -200,7 +215,7 @@ class Context:
     def windows_here(self, disk: str = "") -> bool:
         """Is there a Windows (or BitLocker drive) on this disk, or anywhere?"""
         return any(s.kind == "windows" and (not disk or s.disk and s.disk.name == disk) for s in self.scan.systems) or \
-            any(v.fs.type == "bitlocker" and (not disk or v.disk and v.disk.name == disk) for v in self.scan.storage.volumes)
+            any(bitlocker(v) and (not disk or v.disk and v.disk.name == disk) for v in self.scan.storage.volumes)
 
     def keep(self, name: str, data: Optional[bytes]) -> None:
         """Save a readable copy of a file that is about to change."""
@@ -209,6 +224,10 @@ class Context:
 
     def close(self) -> None:
         self.storage.close()
+
+
+def bitlocker(v: Volume) -> bool:
+    return v.fs.type == "bitlocker" or bool(v.crypt and v.crypt.kind == "bitlocker")
 
 
 def Root_hibernated(ctx: Context, v: Volume) -> bool:
@@ -236,6 +255,13 @@ def refusal(scan: Scan, f: Finding) -> str:
         return "Systems on RAID aren't repaired automatically."
     if any(v.fs.type == "swap" and v.fs.flags.get("hibernated") for v in scan.storage.volumes if v.disk is disk):
         return "Linux is hibernated. Changing its drives now would damage them when it wakes up."
+    if vol and vol.behind:
+        around = [v.crypt for v in scan.unlocked() if v is vol or v.disk is disk]
+        why = next((c.only_read for c in around if c.only_read), "")
+        if why:
+            return why
+        if any(c.kind == "luks" for c in around) and any(v.fs.type == "luks" and v.disk is disk for v in scan.storage.volumes):
+            return "Another encrypted drive on this disk is still locked, so it can't be checked whether Linux is hibernated. Unlock it too."
     return ""
 
 
@@ -340,7 +366,7 @@ def _attempt(trial: Trial, f: Finding, max_risk: int, progress) -> Tuple[str, bo
     try:
         used = ov.used()
         ctx = Context(ov, scan, step)
-        if p.boot_chain and any(v.fs.type == "bitlocker" for v in scan.storage.volumes):
+        if p.boot_chain and any(bitlocker(v) for v in scan.storage.volumes):
             ctx.needs_ok("BitLocker may ask for the recovery key at the next start. Make sure you have it "
                          "(aka.ms/recoverykey) before you agree.")
         ctx.storage.discover()
@@ -374,8 +400,9 @@ def _attempt(trial: Trial, f: Finding, max_risk: int, progress) -> Tuple[str, bo
         return f"The repair was tried on a copy, but caused another problem ({worse}).", dirty
     trial.steps.append(step)
     trial.after = after
-    for name, data in ctx.files.items():
-        trial.files.setdefault(name, data)
+    if not ctx.private:                        # what was inside an encrypted drive must not lie open on the stick
+        for name, data in ctx.files.items():
+            trial.files.setdefault(name, data)
     trial.firmware += ctx.firmware
     return "", dirty
 
@@ -390,6 +417,12 @@ def _worse(before: Scan, after: Scan, p: Playbook) -> str:
     for s in before.systems:
         if not any(a.volume.name == s.volume.name and a.kind == s.kind for a in after.systems):
             return f"{s.name} can't be found any more"
+    for v in before.unlocked():
+        now = next((x.crypt for x in after.unlocked() if x.crypt.id == v.crypt.id), None)
+        if not now:
+            return f"the encrypted drive {v.name} can't be opened any more"
+        if now.seal != v.crypt.seal:
+            return f"the encryption data of {v.name} would change"
     return ""
 
 
@@ -401,7 +434,9 @@ def guards(scan: Scan) -> Callable[[Disk], List[Tuple[int, int]]]:
     def places(disk: Disk) -> List[Tuple[int, int]]:
         out = []
         for v in scan.storage.volumes:
-            if v.disk and v.disk.name == disk.name and v.part and v.fs.type and not v.fs.damaged:
+            if v.disk and v.disk.name == disk.name:
+                out += v.live
+            if v.disk and v.disk.name == disk.name and v.part and v.fs.type and not v.fs.damaged and not v.live:
                 start = v.part.start
                 out.append((start, min(MIB, v.size)))
                 if v.fs.type == "ntfs":

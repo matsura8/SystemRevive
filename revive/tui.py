@@ -8,7 +8,8 @@ from typing import Dict, List, Tuple
 
 from revive.report import WORDS, ai_text, hints, repair_text, verdict
 
-KEYS = "Up/Down select  Enter details  T tell what you saw  R scan again  S shell  B restart  P power off"
+UNLOCK_KEY = "K unlock  "
+KEYS = "Enter open  T tell  C check all  R again  S shell  B restart  P off"
 REPAIR_KEYS = "F repair  U undo  "
 
 
@@ -65,7 +66,10 @@ def _screen(win, data: Dict, saved: str, repairs: bool) -> str:
         head = head[:max(h - 10, 1)]
         for i, line in enumerate(head):
             _put(win, 2 + i, 1, line, curses.A_BOLD)
-        top, room = 3 + len(head), h - 6 - len(head)
+        keys = (REPAIR_KEYS if repairs else "") + (UNLOCK_KEY if data.get("locked") else "") + KEYS
+        bar = ["Up/Down scroll   Esc or Q back"] if detail else textwrap.wrap(keys.replace(" ", "\0").replace("\0\0", "  "), max(w - 3, 20))
+        bar = [b.replace("\0", " ") for b in bar]
+        top, room = 3 + len(head), h - 5 - len(head) - len(bar)
         if detail and items:
             body = lines_for(items[pos], min(max(w - 4, 20), 96))
             scroll = max(0, min(scroll, len(body) - room))
@@ -82,8 +86,9 @@ def _screen(win, data: Dict, saved: str, repairs: bool) -> str:
                 _put(win, y, 3, f"{WORDS[f['severity']]:8}", colors.get(f["severity"], curses.A_BOLD))
                 _put(win, y, 12, f["title"], curses.A_REVERSE if on else 0)
                 _put(win, y + 1, 12, f["target"], curses.A_DIM)
-        _put(win, h - 2, 1, saved)
-        _put(win, h - 1, 1, "Up/Down scroll   Esc or Q back" if detail else (REPAIR_KEYS if repairs else "") + KEYS, curses.A_REVERSE)
+        _put(win, h - 1 - len(bar), 1, saved)
+        for i, line in enumerate(bar):
+            _put(win, h - len(bar) + i, 1, line, curses.A_REVERSE)
         win.refresh()
         key = win.getch()
         if detail:
@@ -93,9 +98,9 @@ def _screen(win, data: Dict, saved: str, repairs: bool) -> str:
                 scroll += 1 if key in (curses.KEY_DOWN, ord("j")) else room - 1
             elif key in (curses.KEY_UP, ord("k"), curses.KEY_PPAGE):
                 scroll -= 1 if key in (curses.KEY_UP, ord("k")) else room - 1
-        elif key in (curses.KEY_DOWN, ord("j")):
+        elif key == curses.KEY_DOWN:
             pos = min(pos + 1, max(len(items) - 1, 0))
-        elif key in (curses.KEY_UP, ord("k")):
+        elif key == curses.KEY_UP:
             pos = max(pos - 1, 0)
         elif key in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT) and items:
             detail, scroll = True, 0
@@ -103,8 +108,12 @@ def _screen(win, data: Dict, saved: str, repairs: bool) -> str:
             return "repair"
         elif key in (ord("u"), ord("U")) and repairs:
             return "undo"
+        elif key in (ord("k"), ord("K")) and data.get("locked"):
+            return "unlock"
         elif key in (ord("t"), ord("T")):
             return "tell"
+        elif key in (ord("c"), ord("C")):
+            return "everything"
         elif key in (ord("r"), ord("R")):
             return "rescan"
         elif key in (ord("s"), ord("S")):
@@ -116,7 +125,7 @@ def _screen(win, data: Dict, saved: str, repairs: bool) -> str:
 
 
 def show(data: Dict, saved: str = "", repairs: bool = False) -> str:
-    """Returns rescan | repair | undo | tell | shell | reboot | poweroff."""
+    """Returns rescan | everything | unlock | repair | undo | tell | shell | reboot | poweroff."""
     import os
     os.environ.setdefault("ESCDELAY", "50")
     return curses.wrapper(_screen, data, saved, repairs)
@@ -179,9 +188,9 @@ def ask(title: str, lines: List[str], word: str = "", seconds: int = 0) -> bool:
     return curses.wrapper(_ask, title, lines, word, seconds)
 
 
-def _tell(win, title: str, lines: List[str]) -> str:
+def _tell(win, title: str, lines: List[str], secret: bool = False) -> str:
     curses.curs_set(1)
-    text = ""
+    text, hidden = "", secret
     while True:
         win.erase()
         h, w = win.getmaxyx()
@@ -191,27 +200,31 @@ def _tell(win, title: str, lines: List[str]) -> str:
             for part in textwrap.wrap(line, max(w - 4, 20)) or [""]:
                 _put(win, y, 1, part)
                 y += 1
-        shown = textwrap.wrap(text + "_", max(w - 6, 20), drop_whitespace=False)[-max(h - y - 4, 1):]
+        # A recovery key has to be compared with the paper, so its digits are shown. Passwords aren't.
+        plain = not hidden or (text and all(c.isdigit() or c in "- " for c in text) and len(text) > 5)
+        shown = textwrap.wrap((text if plain else "*" * len(text)) + "_", max(w - 6, 20), drop_whitespace=False)[-max(h - y - 4, 1):]
         for i, part in enumerate(shown):
             _put(win, y + 1 + i, 3, part, curses.A_BOLD)
-        _put(win, h - 1, 1, "Enter go on   Esc back", curses.A_REVERSE)
+        _put(win, h - 1, 1, "Enter go on   Esc back" + ("   Tab show or hide" if secret else ""), curses.A_REVERSE)
         win.refresh()
         try:
             key = win.get_wch()
         except curses.error:
             continue
         if key in ("\n", "\r", curses.KEY_ENTER):
-            return text.strip()
+            return text if secret else text.strip()
         if key == "\x1b":
             return ""
-        if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+        if key == "\t" and secret:
+            hidden = not hidden
+        elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
             text = text[:-1]
         elif isinstance(key, str) and key.isprintable() and len(text) < 600:
             text += key
 
 
-def tell(title: str, lines: List[str]) -> str:
-    """A line of text from the user, "" if they went back."""
+def tell(title: str, lines: List[str], secret: bool = False) -> str:
+    """A line of text from the user, "" if they went back. secret: a password or key."""
     import os
     os.environ.setdefault("ESCDELAY", "50")
-    return curses.wrapper(_tell, title, lines)
+    return curses.wrapper(_tell, title, lines, secret)

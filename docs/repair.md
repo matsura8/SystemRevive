@@ -20,6 +20,7 @@ By hand, in the shell (`S`) or on a disk image:
 revive repair --trial                      # work out repairs, write nothing
 revive repair                              # ask, then write
 revive repair --image disk.img --firmware uefi --backup /mnt/other
+revive repair --unlock                     # ask for the keys of encrypted drives first
 revive undo --list
 revive undo
 ```
@@ -45,6 +46,23 @@ old contents back (automatic mode does it by itself after 20 seconds).
 Undo restores the disk byte for byte. It refuses once the PC has used the disk again,
 because old blocks would then damage newer files. Copies of changed settings files are in
 the backup's `files/` folder for that case.
+
+## Encrypted drives
+
+Once a BitLocker or LUKS drive is [unlocked](diagnosis.md#encrypted-drives) with **K**, `F` also repairs what is inside.
+**This is experimental: it has only been tested on small disks made for it, never on a real PC.** Have a copy of important files.
+
+- The drive is opened on top of the trial copy, so step 2 to 5 above are the same. The key never leaves the memory.
+- The undo backup holds the drive's blocks as they are on the disk, encrypted. Undo therefore needs no key, and the
+  backup shows nothing without it. The readable copies of changed files are left out.
+- A checksum covers everything on the drive that isn't contents: key slots, headers, BitLocker's own data. A repair
+  that would change any of it is dropped.
+- A new Linux startup image is only used if it holds the tool and a usable entry for every drive the system is on. Debian's
+  tools find these drives by asking the kernel, which they aren't allowed to do here. So while the image is built they see
+  a copy of `/etc/crypttab` in which these drives have the option `initramfs`. The file on the drive stays as it is.
+- Automatic mode never does this, because the key has to be typed first.
+- Only read, never repaired: BitLocker drives with paused protection, unusual encryption setups, and a LUKS drive while
+  another one on the same disk is still locked (Linux might be hibernated there).
 
 ## What it won't do
 
@@ -103,15 +121,30 @@ Limits of the evidence:
 - **Windows** disks are stand-ins without Windows' own files, so nothing shows yet that a
   repaired Windows starts.
 - Only **Debian 13** guests are tested. Other families use their documented commands.
-- XFS, btrfs and LVM are covered by a few cases each; encrypted Linux and Windows on
-  dynamic disks by none.
+- XFS, btrfs and LVM are covered by a few cases each; Windows on dynamic disks by none.
+- Encrypted drives: see below.
 - No repair has been made on a real PC.
+
+`test_repair_encrypted.py` puts the same faults inside BitLocker disks encrypted by Windows 11 (58 faults) and inside
+LUKS 2, with and without LVM (34 faults). What is repaired on an open disk is repaired there too, with the same checks for
+lost files, exact undo, power cuts and untouched encryption data, except:
+
+- A lost partition table or entry can't be restored for encrypted partitions, which don't tell their size.
+
+`test_repaired_boots.py` starts the 25 repaired LUKS guests whose fault had stopped them: each asks for its passphrase and
+reaches the login. `tests/vm/test_encrypted.py` does unlock, repair, start and undo with the real ISO. An image that couldn't
+open its drive, for example because it lacks the key file, is refused. All of this is Debian 13 with one LUKS 2 drive;
+other families, several encrypted drives and encrypted `/boot` aren't tested.
+
+`check-bitlocker.ps1` then lets Windows look at the repaired BitLocker disks: it unlocks them with the recovery key,
+protection is still on, all files are the same, and `chkdsk` finds nothing it doesn't also find on the untouched disk.
 
 ## Running the tests
 
 | Command | Time |
 |---|---|
 | `make test-repairs` (`.\scripts\test.ps1 -Repairs`) | about 6 min |
+| `TESTS=tests/faults/test_repair_encrypted.py scripts/repairs.sh`, in the container; the BitLocker disks come from `make-bitlocker.ps1`, the guests' extra packages from `make-crypt-debs.sh` | about 3 min |
 | `make broken-guests test-vm` | about 15 min |
 
 With `--tmpfs /tmp:size=14g,exec` on the Docker command, the matrix alone takes under 2 min.

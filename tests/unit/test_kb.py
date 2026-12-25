@@ -8,7 +8,7 @@ from revive.causes import CAUSES, STOP_CODES
 
 
 def own():
-    return kb.articles()[:len(kb.articles()) - len(CAUSES)]
+    return kb.articles()[:len(kb.articles()) - sum(c.for_ai for c in CAUSES.values())]
 
 
 def test_size_and_shape():
@@ -44,6 +44,26 @@ def test_no_dangerous_advice():
 ])
 def test_finds(text, title):
     assert title in kb.search(text)[0].title, [a.title for a in kb.search(text)]
+
+
+@pytest.mark.parametrize("text, title", [
+    ("Status: 0xc00000ba", "critical system driver"), ("error 0x80073712 when updating", "component store"),
+    ("Windows Resource Protection found corrupt files but was unable to fix some of them.", "System File Checker"),
+    ("File: \\Windows\\System32\\config\\system Status: 0xc000014c", "registry file"),
+    ("it keeps booting into safe mode", "Safe Mode"), ("installed CrowdStrike yesterday", "Security software"),
+])
+def test_finds_messages_about_damage(text, title):
+    assert title in " | ".join(a.title for a in kb.search(text, 4))      # the AI gets four
+
+
+def test_exact_articles_are_not_found_by_similar_words():
+    assert [a for a in own() if a.exact]
+    hits = kb.search("bought a bigger drive, copied everything over, now a blue page says my pc needs repairing", 20)
+    assert hits and not [a.title for a in hits if a.exact]
+
+
+def test_credits_are_not_shown():
+    assert not [a.title for a in own() if "source:" in a.body or "windows-server/" in a.body]
 
 
 def test_nonsense_scores_low():

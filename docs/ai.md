@@ -45,44 +45,59 @@ stand-in model that gives wrong, broken and malicious answers.
 
 ## Knowledge base
 
-`kb/*.md` holds more than 200 short articles, written for this project: Windows stop codes and
+`kb/*.md` holds 250 short articles, written for this project: Windows stop codes and
 boot errors, Linux and GRUB messages, S.M.A.R.T. attributes, firmware and "what happened
 just before". `revive/kb.py` looks for exact codes and on-screen texts first, then for words
 (SQLite FTS5, BM25). The model gets the best four; without a model they're used directly.
 [kb/README.md](../kb/README.md) explains the format.
 
+`kb/windows-damage.md` covers damaged Windows files, the registry, failed updates and sign-in trouble,
+with facts from Microsoft's support articles (CC BY 4.0, named in each entry). It's found only by exact
+codes and texts. Found by similar words too, it pushed better notes aside. The test cases hardly ever
+show these messages, so the scores below say nothing about how much it helps.
+
 ## How good is it?
 
-Share of cases where the right cause came first. 110 held-out cases: what users say, bare
-logs, both together, several findings at once, and cases where the right answer is
-"unknown". "Harmful" counts repairs that would be recommended on a failing disk or without
-a fault.
+Share of cases where the right cause came first, on three sets of cases the models were neither
+trained nor chosen on:
 
-| | Right first | Among the first three | Harmful |
-|---|---|---|---|
-| Rules and known on-screen texts (as in Phase 2) | 36% | 48% | 0 |
-| Rules and knowledge search, no AI | 53% | 78% | 0 |
-| Lite model before fine-tuning, earlier prompt | 61% | 75% | 0 |
-| Lite model before fine-tuning | 57% | 75% | 0 |
-| **Lite model** | **66%** | 80% | 0 |
-| Standard model, earlier prompt | 68% | 78% | 0 |
-| **Standard model** | **71%** | 82% | 0 |
+- **Written cases**, 110 and 100: what users say, bare logs, both together, several findings at
+  once, and cases where the right answer is "unknown". An AI assistant wrote them.
+- **Forum posts**, 160: real posts from Super User, Ask Ubuntu and Unix & Linux Stack Exchange. In
+  half of them (81) the post doesn't show the cause, so "unknown" is right.
 
-Both are better than no AI by more than chance (sign test over the cases: p = 0.01 and
-0.0005). They're still wrong in about three of ten unclear cases, which is why their
-suggestions are marked as guesses. Without the checks around it, the model alone would have
-pointed to a wrong repair in 4 of the 110 cases, on a failing disk or without a fault. Its
-weakest side is admitting that it doesn't know (8 and 10 of 16).
+| | Written, first set | Written, second set | Forum posts | Harmful |
+|---|---|---|---|---|
+| Rules and known on-screen texts (as in Phase 2) | 36% | 24% | 44% | 0 |
+| Rules and knowledge search, no AI | 53% | 29% | 17% | 0 |
+| Lite model before fine-tuning | 57% | 36% | 31% | 0 |
+| Lite model, first fine-tuning | 66% | 50% | 28% | 0 |
+| **Lite model** | **70%** | **58%** | **64%** | 0 |
+| **Standard model** | **71%** | **51%** | **35%** | 0 |
 
-Expect a point or two of difference between runs: a second run of the Lite model gave 68% and
-82%. The disk asks the model only when it's needed; scored that way the results are the same.
+"Harmful" counts repairs that would be recommended on a failing disk or without a fault. Without
+the checks around it, the Lite model alone would have pointed to one in 2, 3 and 10 cases.
 
-The held-out cases were scored twice, once per prompt; the prompt and the models were chosen
-on the development cases.
+What the second fine-tuning changed, and what it didn't:
 
-The fine-tuned model isn't published yet. A build made elsewhere uses the untrained one: it
-puts the right cause first a little more often than no AI (57% to 53%), but names it among
-the first three less often (75% to 78%).
+- It learned to say that it doesn't know. On forum posts that don't show the cause it now says so
+  in 66 of 81 cases; before in 4, the Standard model in 11.
+- It didn't get better at naming the cause. Where a forum post does show it, the Lite model finds
+  it in 37 of 79 cases; before in 41, the Standard model in 45. These differences are within
+  chance. On the written cases with a cause it went from 65 to 65 of 94 and from 42 to 46 of 85.
+- When it says it's sure about a forum post it's right in 35 of 66 cases, before in 41 of 154. So
+  a suggestion is still wrong about every second time there, which is why it's marked as a guess.
+
+The Lite model beats rules with knowledge search on each set by more than chance (sign test over
+the cases: p = 0.003 or less). Against the first fine-tuning only the forum result is beyond
+chance (p < 0.0001; the written sets 0.56 and 0.17).
+
+Expect a point or two of difference between runs. The first written set was scored several times
+during the project, the other two once per model. An AI assistant decided which cause a forum
+post shows, from its accepted answer; no person has checked that. The Lite model learned from other
+posts of the same forums, labelled the same way, which favours it over the Standard model there.
+
+The fine-tuned model isn't published yet. A build made elsewhere uses the untrained one.
 
 Time for an answer on 4 cores of a Ryzen 9 5950X, once with full and once with half the
 processor time (a rough stand-in for a 4-core PC from 2015; no such PC was tested):
@@ -98,9 +113,20 @@ All eight candidates on the 60 development cases, untrained: Qwen3.5 4B 88%, Qwe
 77%, Granite 4.0 1B 75%, Phi-4-mini 75%, Ministral 3 3B 70%, SmolLM3 3B 70%, Granite 4.2 3B
 63%, Qwen3 1.7B 50%; rules and search 58%. (Phi-4-mini and SmolLM3 were scored with the
 final prompt, the others with the one before it. With the final prompt the untrained Granite
-1B dropped to 63% and the fine-tuned one reached 83%. The others also ran before a bug was
+1B dropped to 63%; the fine-tuned one now in use reached 87%. The others also ran before a bug was
 fixed that could mix up the articles when several questions were asked at once, so treat
 these numbers as a rough order.)
+
+## What the Lite model was trained on
+
+4,600 examples made by `training/generate.py`: hand-written texts, scans of disks broken on
+purpose, the knowledge base, and a pool of 946 real texts from the three forums and Microsoft's
+support articles. [training/README.md](../training/README.md) has the commands and sources.
+
+The forum texts are under CC BY-SA 2.5, 3.0 or 4.0 and the articles under CC BY 4.0; every entry in
+`training/stories/forum.jsonl` names its page, authors and licence. The base model is under
+Apache-2.0. Whether a share-alike licence on training texts reaches the trained weights is legally
+unsettled, so decide that before the model is published.
 
 ## Building
 
@@ -117,7 +143,7 @@ scripts/ai-eval.sh dev out/ai Qwen3.5-4B-Q4_K_M.gguf      # with models
 make test-ai                                               # release gate, held-out cases
 ```
 
-`tests/ai/dev.jsonl` (60 cases) is for tuning. `tests/ai/heldout.jsonl` (110 cases) isn't:
-don't read it when you change prompts, articles or training data, or its result means
-nothing. Both were written by an AI assistant that only knew the list of causes, so they
-are no substitute for reports from real users.
+`tests/ai/dev.jsonl` (60 cases) is for tuning, and so are the texts `training/val_cases.py`
+writes. `heldout.jsonl` (110), `heldout2.jsonl` (100) and `forum.jsonl` (160) aren't: don't read
+them when you change prompts, articles or training data, and score only the model you have already
+chosen, or their results mean nothing.

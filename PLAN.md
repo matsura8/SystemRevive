@@ -26,7 +26,7 @@ Distribution: a hybrid ISO image (written to USB or burned to DVD) with signed c
 - Machines that fail POST (no firmware boot): nothing on a USB can run there. The knowledge base will still include beep and LED code references that a user can look up from another device.
 - Apple Macs (T2 or Apple Silicon), Chromebooks, and phones.
 - Windows on ARM and ARM64 Linux. These are planned for phase 5 (see §15).
-- Malware removal and data recovery as a product. PhotoRec and ddrescue are included as tools, but the AI won't try to drive forensic recovery.
+- Malware removal and data recovery as a product. A malware scan is included, but it only reports (see docs/malware.md). PhotoRec and ddrescue are included as tools, but the AI won't try to drive forensic recovery.
 - Shipping any Microsoft binaries (WinPE, bootmgr, DISM). These are not redistributable. See §8.1 for how Windows-native repairs are done anyway.
 
 ---
@@ -211,7 +211,7 @@ Shortlist to benchmark (all permissively licensed as of writing; **re-verify the
 Avoid models with custom or restrictive licenses (for example, Llama Community License, Gemma Terms, Qwen Research License on Qwen2.5-3B) so the image stays plainly redistributable.
 
 **Chosen in Phase 3** (scores in [docs/ai.md](docs/ai.md)): Qwen3.5-4B for Standard, and Granite 4.0 1B, fine-tuned here,
-for Lite. Both are Apache-2.0.
+for Lite. Both are Apache-2.0; part of the fine-tuning texts are CC BY-SA and CC BY (see §13).
 
 **Selection is by benchmark, not reputation.** Use the evaluation suite in §7.6, and pick the best accuracy per GB per token/s.
 
@@ -392,6 +392,7 @@ The rule engine correlates evidence (for example, NTFS corruption + SMART pendin
 | File systems | `e2fsprogs`, `xfsprogs`, `btrfs-progs`, `f2fs-tools`, `dosfstools`, `exfatprogs`, `ntfs-3g` (GPL-2), `hfsprogs` |
 | Block / crypto | `cryptsetup` (GPL-2, LUKS + BitLocker), `dislocker` (GPL-2), `lvm2`, `mdadm`, `thin-provisioning-tools` |
 | Windows offline | `hivex` (LGPL-2.1), `chntpw` (GPL-2), `wimlib` (GPL-3/LGPL-3), `libvshadow`/`vshadowmount` (LGPL-3), `python-evtx` (Apache-2.0), `minidump` (MIT) |
+| Malware scan (reports only) | `clamav` (GPL-2), without signatures |
 | Imaging / recovery | `gddrescue` (GPL-3), `partclone` (GPL-2), `photorec` (GPL-2+), `rsync` |
 | Hardware | `smartmontools`, `nvme-cli`, `memtester`, `memtest86+`, `rasdaemon`, `stress-ng`, `fio`, `lm-sensors`, `dmidecode`, `lshw`, `hwinfo`, `pciutils`, `usbutils`, `edid-decode`, `upower`, `tpm2-tools` (all GPL/LGPL/BSD) |
 | AI | `llama.cpp` (MIT), model GGUF (Apache-2.0/MIT), SQLite FTS5 (public domain) |
@@ -473,7 +474,7 @@ A small, rotating test bench: an older BIOS-only PC, an Intel VMD laptop, an AMD
 
 ## 13. Distribution and licensing
 
-- **Licenses:** project code GPL-3.0-or-later. Knowledge base text CC-BY-SA-4.0. Model weights keep their upstream license. Fine-tune data and scripts are published separately.
+- **Licenses:** project code GPL-3.0-or-later. Knowledge base text CC-BY-SA-4.0. Model weights keep their upstream license; before the fine-tuned Lite model is published, settle whether the CC BY-SA forum texts it learned from affect that. Fine-tune data and scripts are published separately.
 - **Release artifacts:** ISO (Standard, Lite, Libre), checksums, signatures, SBOM, source bundle, and a `CHANGELOG` that lists the shim/GRUB/kernel versions and SBAT levels.
 - **Writing to USB:** documented for Rufus (DD mode), balenaEtcher, Fedora Media Writer, `dd`, and GNOME Disks. Ventoy works but needs Ventoy's own Secure Boot MOK enrollment (documented).
 - **Updates:** a new ISO every month or on any Debian security update to shim, GRUB, or the kernel. An optional `revive-update` command can refresh the model or KB onto REVIVE-DATA from a verified signed bundle (user-triggered only).
@@ -542,6 +543,21 @@ cases the right cause comes first in 71% (Standard) and 66% (Lite), against 53% 
 the Phase 2 rules. No harmful pick. With half the processor time of 4 cores, the Standard model needs about a minute
 including loading. See [docs/ai.md](docs/ai.md). Open: the cases were written by an AI assistant, not collected from
 users; no 2015 PC was tested; the fine-tuned model isn't published yet, so builds elsewhere fall back to the original, which is hardly better than no AI.
+
+**Second fine-tuning (2026-12-22).** The Lite model was trained again on 4,600 examples, partly from a pool of
+946 real forum posts and support articles. Right cause first: 70% (before 66%) and 58% (50%) on the two sets of written cases, and 64%
+(28%) on 160 real forum posts; the Standard model gets 71%, 51% and 35%. No harmful pick. Nearly all of the gain is that
+it now says "unknown" when the text doesn't show the cause; it isn't better at naming causes. Open: no person has
+checked the labels; the list lacks causes for "Windows replaced GRUB in the MBR" and "wrong or two active partitions";
+the model isn't published.
+
+**Wider Windows checks (2026-12-23).** Damaged program files, registry files and settings, event logs, crash dumps, signs of
+malware, and an optional ClamAV scan. All of them only report. See [docs/diagnosis.md](docs/diagnosis.md) and
+[docs/malware.md](docs/malware.md). Open: tried on one real Windows only; the crash dump reader has never seen a real dump;
+the malware scan was tried with the official signatures, but not with real malware; the setup log isn't read.
+
+**Encrypted drives (2026-12-23).** BitLocker and LUKS drives can be unlocked with their key (part of §8.3), and since 2026-12-24 also
+repaired inside, as an experiment without a real PC. See [docs/diagnosis.md](docs/diagnosis.md) and [docs/repair.md](docs/repair.md).
 
 *Finding:* UEFI firmware based on EDK II repairs a GPT with one good copy by itself at power-on. Phase 2 must read the
 table again right before repairing it.

@@ -49,10 +49,27 @@ def _fstab(root) -> List[Tuple[int, List[str]]]:
     return out
 
 
+def _name_drives(scan, root) -> None:
+    """What this system calls the encrypted drives we opened; fstab and GRUB use these names."""
+    drives = [v for v in scan.storage.volumes if v.crypt and v.crypt.opened and v.crypt.kind == "luks"]
+    table = [f for f in (l.split("#")[0].split() for l in (root.text("etc/crypttab") or "").splitlines()) if len(f) >= 2]
+    for v in drives:
+        ids = {f"UUID={v.crypt.id}", f"/dev/disk/by-uuid/{v.crypt.id}", f"PARTUUID={v.partuuid}", f"/dev/disk/by-partuuid/{v.partuuid}"}
+        name = next((f[0] for f in table if f[1].strip("\"'") in ids), "") or \
+            (table[0][0] if len(table) == len(drives) == 1 and table[0][1].startswith("/dev/") else "")
+        if not name and not v.crypt.mapper:
+            name = f"luks-{v.crypt.id}"                       # systemd's own choice
+        if re.fullmatch(r"[\w.+-]{1,100}", name) and name != "control":
+            v.crypt.mapper = name
+            if f"/dev/mapper/{name}" not in v.aliases:
+                v.aliases.append(f"/dev/mapper/{name}")
+
+
 def _check_system(scan, s: System) -> None:
     root, st = s.root, scan.storage
+    _name_drives(scan, root)
     fstab = _fstab(root)
-    locked = scan.has("fs.locked")
+    locked = scan.has("fs.locked") or bool(scan.unlocked())      # we open them under names of our own
 
     # Attach separate /boot, /boot/efi, /usr and /var so paths below resolve.
     esp = None

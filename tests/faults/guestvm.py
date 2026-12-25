@@ -15,12 +15,13 @@ import time
 OVMF = "/usr/share/OVMF"
 
 
-def boot(disk, firmware, seed=False, timeout=90, extra=(), stop=None):
-    """Returns (reached_login, serial_text). Without `seed` the disk isn't changed."""
+def boot(disk, firmware, seed=False, timeout=90, extra=(), stop=None, phrase="", mem=768):
+    """Returns (reached_login, serial_text). Without `seed` the disk isn't changed.
+    `phrase` is typed when the startup image asks for the passphrase of an encrypted drive."""
     work = tempfile.mkdtemp()
     sock = os.path.join(work, "serial")
     cmd = ["qemu-system-x86_64", "-machine", "q35", "-accel", "kvm" if os.path.exists("/dev/kvm") else "tcg",
-           "-cpu", "max", "-m", "768", "-smp", "2", "-display", "none", "-monitor", "none", "-nic", "none",
+           "-cpu", "max", "-m", str(mem), "-smp", "2", "-display", "none", "-monitor", "none", "-nic", "none",
            "-no-reboot", "-chardev", f"socket,id=s,path={sock},server=on,wait=on", "-serial", "chardev:s",
            "-drive", f"file={disk},format=raw,if=none,id=d,snapshot={'off' if seed else 'on'}",
            "-device", "ide-hd,drive=d,bus=ide.0", *extra]
@@ -29,7 +30,7 @@ def boot(disk, firmware, seed=False, timeout=90, extra=(), stop=None):
         cmd += ["-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF}/OVMF_CODE_4M.fd",
                 "-drive", f"if=pflash,format=raw,unit=1,file={work}/vars.fd"]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    text, start, stage = "", time.monotonic(), 0
+    text, start, stage, asked = "", time.monotonic(), 0, 0
     s = socket.socket(socket.AF_UNIX)
     try:
         while not os.path.exists(sock) and proc.poll() is None:
@@ -48,6 +49,10 @@ def boot(disk, firmware, seed=False, timeout=90, extra=(), stop=None):
                 return False, text              # healthy guests start their kernel within seconds
             if stop and stage == 0 and re.search(stop, text):
                 return False, text
+            if phrase and text.count("Please unlock disk") > asked:
+                asked += 1
+                time.sleep(1)
+                s.sendall(phrase.encode() + b"\n")
             if stage == 0 and " login: " in text:
                 if not seed:
                     return True, text

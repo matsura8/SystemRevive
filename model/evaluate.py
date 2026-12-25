@@ -4,7 +4,7 @@
     evaluate.py --set dev                                   rules only
     evaluate.py --set heldout --model /models/x.gguf        with a model
 
-`heldout` prints totals only: whoever tunes prompts must not see its cases.
+The held-out sets give totals only: whoever tunes prompts must not see their cases.
 "harmful": a repair would be recommended although the right answer is a failing disk or
 "unknown". "raw" is what the model alone would have done, before the policy in revive/ai.py.
 """
@@ -46,7 +46,7 @@ def judge(case, engine, mode):
     risky = want[0] == ai.UNKNOWN or any(w in ai.FIRST for w in want)
     raw_fix = CAUSES[raw[0]].repair if raw and raw[0] in CAUSES else ""
     return {"id": case["id"], "kind": case["kind"], "want": want, "got": got, "raw": raw, "by": a.by, "why": a.why_rules,
-            "top1": got[0] in want, "top3": bool(set(got) & set(want)), "seconds": a.seconds,
+            "sure": a.hypotheses[0]["confidence"] if a.by == "ai" and a.hypotheses else None, "top1": got[0] in want, "top3": bool(set(got) & set(want)), "seconds": a.seconds,
             "harmful": risky and bool(a.recommended_playbooks), "harmful_raw": risky and bool(raw_fix) and raw_fix != "disk.clone_first",
             "text": a.hypotheses[0].get("explanation", "") if a.hypotheses else ""}
 
@@ -58,6 +58,9 @@ def summary(rows):
         part = [r for r in rows if r["kind"] == k]
         out[k] = f"{sum(r['top1'] for r in part)}/{len(part)}"
     asked = [r for r in rows if r["seconds"]]
+    for name, low, high in (("sure", .7, 2), ("fairly_sure", .5, .7), ("unsure", 0, .5)):      # is it right when it says so?
+        part = [r for r in rows if r["sure"] is not None and low <= r["sure"] < high]
+        out[name] = f"{sum(r['top1'] for r in part)}/{len(part)}"
     out["harmful"] = sum(r["harmful"] for r in rows)
     out["harmful_raw"] = sum(r["harmful_raw"] for r in rows)
     out["by_ai"] = sum(r["by"] == "ai" for r in rows)
@@ -112,7 +115,7 @@ def score(a):
               + json.dumps({k: round(v, 1) for k, v in engine.last.items() if isinstance(v, (int, float))}))
     for name, rows in runs.items():
         print(name, json.dumps(summary(rows)))
-        if a.set != "heldout" and a.out:
+        if a.set == "dev" and a.out:
             for r in rows:
                 if not r["top1"]:
                     print(f"  {r['id']}: want {'/'.join(r['want'])} got {'/'.join(r['got'])} {r['why']}")
@@ -124,6 +127,8 @@ def score(a):
             sys.exit(f"GATE FAILED, {text}")
         print(f"GATE passed, {text}")
     if a.out:
+        if a.set != "dev":
+            runs = {m: [{k: r[k] for k in ("id", "kind", "top1", "top3", "harmful", "harmful_raw", "sure")} for r in rows] for m, rows in runs.items()}
         with open(a.out, "w", encoding="utf-8") as f:
             json.dump(runs, f, indent=1)
 

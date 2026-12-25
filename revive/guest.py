@@ -11,7 +11,8 @@ import os
 import re
 import stat
 import tempfile
-from typing import Dict, List, Optional
+from contextlib import contextmanager
+from typing import Dict, Iterator, List, Optional
 
 from revive.repair import Cannot, Context
 from revive.runner import Result
@@ -76,6 +77,7 @@ class Guest:
             path = os.path.join(parent, os.path.basename(where))
             os.mkdir(path)
         extra = {"xfs": ",nouuid", "vfat": ",umask=0077"}.get(v.fs.type, "") + (f",subvol={subvol}" if subvol else "")
+        self.ctx.changing(v.dev)
         self.ctx.mount(v.fs.type, "rw,nodev,nosuid" + extra, v.dev, path, f"Opening {v.name}")
         self._mounts.append(path)
 
@@ -156,6 +158,23 @@ class Guest:
             f"--mount-proc={self.dir}/proc", "setpriv", f"--bounding-set=-all,+{caps.replace(',', ',+')}", "--inh-caps=-all",
             "--no-new-privs", "chroot", self.dir, "/usr/bin/env", "-i", f"PATH={PATH}", "HOME=/root", "LC_ALL=C",
             "TERM=dumb", "DEBIAN_FRONTEND=noninteractive", *extra, *argv, timeout=timeout, ok=ok, what=what or argv[0])
+
+    @contextmanager
+    def shown(self, rel: str, data: bytes) -> Iterator[None]:
+        """The system's programs see `data` in this file. The file itself stays as it is."""
+        path = self.root.resolve(rel)
+        if not path:
+            raise Cannot(f"/{rel} doesn't exist.")
+        fd, copy = tempfile.mkstemp(dir=self.ctx.tmp)
+        with open(fd, "wb") as f:
+            f.write(data)
+        self.ctx.run("mount", "--bind", copy, path)
+        self._mounts.append(path)
+        try:
+            yield
+        finally:
+            if self.ctx.run_tool.run("umount", path).ok:       # otherwise it's tried again at the end
+                self._mounts.remove(path)
 
     # -- files --
 

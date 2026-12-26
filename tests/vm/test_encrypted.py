@@ -12,7 +12,7 @@ import pytest
 
 from firmware import by_name
 from qemu import boot
-from test_diagnosis import DONE
+from test_diagnosis import DONE, needs
 from test_internal_disk import sha256
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "faults"))
@@ -23,12 +23,10 @@ REPAIRED = r"REVIVE-REPAIR: done applied=(\d+)[^\r\n]*[\r\n]"
 UNLOCKED = r"REVIVE-UNLOCK:[\s\S]*" + DONE
 
 
-@pytest.mark.parametrize("name, fault, mem", [("bitlocker", "win.driver.boot_disabled", 3072),
-                                              ("luks", "linux.fstab.missing_device", 4096),
-                                              ("luks-image", "linux.initramfs.missing", 4096)])
+@pytest.mark.parametrize("name, fault, mem", [pytest.param(*c, marks=needs(f"{DIR}/{c[0]}.raw")) for c in (
+    ("bitlocker", "win.driver.boot_disabled", 3072), ("luks", "linux.fstab.missing_device", 4096),
+    ("luks-image", "linux.initramfs.missing", 4096))])
 def test_unlock_repair_undo(name, fault, mem, stick, runs_dir, tmp_path):
-    if not os.path.exists(f"{DIR}/{name}.raw"):
-        pytest.skip("run tests/faults/sealed.py first")
     disk = str(shutil.copy(f"{DIR}/{name}.raw", tmp_path / "disk.raw"))
     before = sha256(disk)
     with open(f"{DIR}/{name}.json") as f:

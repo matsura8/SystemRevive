@@ -32,4 +32,5 @@ def stick(iso, tmp_path):
     path = str(tmp_path / "stick.img")
     copy_patiently(iso, path)
     os.truncate(path, os.path.getsize(path) + (1 << 30))        # room for the undo backup
-    return path
+    yield path
+    os.unlink(path)                                             # 5 GB for each test; the logs are in runs/

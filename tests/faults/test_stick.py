@@ -65,6 +65,25 @@ def test_what_is_saved_stays(name, whole, monkeypatch):
         assert len(os.listdir(base)) == 3 and os.path.getsize(f"{base}/2.txt") == 100000
 
 
+def test_stick_let_go_late(name, monkeypatch):
+    """Something still has the loop device open when it's detached. The next save right after must wait for that."""
+    held = os.open(f"/dev/{name}", os.O_RDONLY | os.O_EXCL)
+    mounted, run, slow = stick._mounted, stick._run, []
+    monkeypatch.setattr(stick, "_mounted", lambda: mounted() + [name])
+
+    def late(*cmd):
+        if cmd[:2] == ("losetup", "-d"):
+            with open(cmd[2], "rb") as f:
+                slow.append(subprocess.Popen(["sleep", "0.5"], stdin=f))
+        run(*cmd)
+    monkeypatch.setattr(stick, "_run", late)
+    for _ in range(3):
+        with stick.opened():
+            pass
+    assert len(slow) == 3 and [p.wait() for p in slow] == [0, 0, 0]
+    os.close(held)
+
+
 def test_never_opened_twice(name, monkeypatch):
     held = os.open(f"/dev/{name}", os.O_RDONLY | os.O_EXCL)
     mounted = stick._mounted

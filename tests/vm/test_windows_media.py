@@ -13,10 +13,12 @@ import pytest
 
 from firmware import by_name
 from qemu import boot, copy_patiently
+from test_diagnosis import needs
 from test_repair import REPAIRED
 
 sys.path[:0] = [os.path.join(os.path.dirname(__file__), "..", "faults"), os.path.join(os.path.dirname(__file__), "..", "..")]
 WINDOWS_ISO = os.environ.get("REVIVE_WINDOWS_ISO", "")
+BROKEN = "/realwin/{}-core-files-damaged-everywhere-broken.raw"
 
 
 def add_windows(path):
@@ -44,12 +46,11 @@ def add_windows(path):
         sh("losetup", "-d", loop)
 
 
-@pytest.mark.parametrize("fw", ["uefi", "bios"])
+@pytest.mark.skipif(not WINDOWS_ISO, reason="needs the ISO of a real Windows")
+@pytest.mark.parametrize("fw", [pytest.param(fw, marks=needs(BROKEN.format(fw))) for fw in ("uefi", "bios")])
 def test_files_from_the_windows_iso(fw, stick, runs_dir, tmp_path):
     import winvm
-    base = f"/realwin/{fw}-core-files-damaged-everywhere-broken.raw"
-    if not WINDOWS_ISO or not os.path.exists(base):
-        pytest.skip("needs a real Windows and its ISO")
+    base = BROKEN.format(fw)
     add_windows(stick)
     disk = str(tmp_path / "disk.qcow2")
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", base, "-F", "raw", disk], check=True)

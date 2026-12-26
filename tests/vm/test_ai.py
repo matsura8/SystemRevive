@@ -34,6 +34,7 @@ def test_what_the_user_types(mem, by, iso, runs_dir, tmp_path):
     assert sha256(disk) == before
 
 
+@pytest.mark.skipif(not os.path.exists(HEALTHY), reason="no guest disks built")
 def test_check_all(iso, runs_dir, tmp_path):
     """Key C: every Windows program file, then the malware scan, which has no signatures here and says so."""
     disk = shutil.copy(HEALTHY, tmp_path / "disk.raw")

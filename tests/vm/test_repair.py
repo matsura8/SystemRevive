@@ -11,7 +11,7 @@ import pytest
 
 from firmware import by_name
 from qemu import MENU, boot
-from test_diagnosis import DIR, DONE
+from test_diagnosis import DIR, DONE, needs
 from test_internal_disk import sha256
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "faults"))
@@ -24,15 +24,17 @@ CASES = ["three-faults-at-once-uefi", "mbr-code-zeroed", "superblock-hides-missi
 WINDOWS = ["regback-system-garbage-uefi", "ntoskrnl-missing-uefi"]
 
 
+def disk_of(name):
+    return f"{DIR}/{name}.raw"
+
+
 def broken(name, tmp_path):
-    if not os.path.exists(f"{DIR}/{name}.raw"):
-        pytest.skip(f"{name} isn't built")
     disk = str(tmp_path / "disk.raw")
-    shutil.copy(f"{DIR}/{name}.raw", disk)
+    shutil.copy(disk_of(name), disk)
     return next(c for c in ALL if c.id == name), disk
 
 
-@pytest.mark.parametrize("name", CASES + WINDOWS)
+@pytest.mark.parametrize("name", [pytest.param(n, marks=needs(disk_of(n))) for n in CASES + WINDOWS])
 def test_automatic_repair(name, stick, runs_dir, tmp_path):
     c, disk = broken(name, tmp_path)
     r = boot(by_name(c.firmware), stick, os.path.join(runs_dir, "repair-" + name), internal_disk=disk,
@@ -46,6 +48,7 @@ def test_automatic_repair(name, stick, runs_dir, tmp_path):
         assert ok, log[-800:]
 
 
+@needs(disk_of("win-esp-formatted"))
 def test_windows_boot_files_after_typing_yes(stick, runs_dir, tmp_path):
     """Rebuilding Windows' boot configuration is never automatic: F, then YES."""
     c, disk = broken("win-esp-formatted", tmp_path)
@@ -60,6 +63,7 @@ def test_windows_boot_files_after_typing_yes(stick, runs_dir, tmp_path):
     assert sha256(disk) != before
 
 
+@needs(disk_of(CASES[0]))
 def test_undo_from_the_console(stick, runs_dir, tmp_path):
     c, disk = broken(CASES[0], tmp_path)
     before = sha256(disk)
@@ -72,6 +76,7 @@ def test_undo_from_the_console(stick, runs_dir, tmp_path):
     assert sha256(disk) == before, "undo didn't bring back the old disk"
 
 
+@needs(disk_of("fallback-loader-removed"))
 def test_firmware_boot_entry(stick, runs_dir, tmp_path):
     """No boot entry and no fallback loader: both are made, and undo removes both."""
     c, disk = broken("fallback-loader-removed", tmp_path)
@@ -87,6 +92,7 @@ def test_firmware_boot_entry(stick, runs_dir, tmp_path):
     assert sha256(disk) == before
 
 
+@needs(disk_of(CASES[0]))
 def test_diagnose_mode_changes_nothing(stick, runs_dir, tmp_path):
     c, disk = broken(CASES[0], tmp_path)
     before = sha256(disk)
@@ -97,6 +103,7 @@ def test_diagnose_mode_changes_nothing(stick, runs_dir, tmp_path):
     assert "REVIVE-REPAIR" not in r.text and sha256(disk) == before
 
 
+@needs(disk_of("ntoskrnl-missing-uefi"))
 def test_started_from_the_stick_as_a_whole(stick, runs_dir, tmp_path):
     """If a slow stick's partitions show up late, the live system mounts the whole stick, and Linux refuses to mount the data
     partition beside it. Reports and backups must be saved all the same."""
@@ -112,6 +119,7 @@ def test_started_from_the_stick_as_a_whole(stick, runs_dir, tmp_path):
     assert "Report saved on this stick" in r.text and re.search(r"done applied=[1-9]", r.text), r.tail()
 
 
+@needs(disk_of(CASES[0]))
 def test_nothing_is_written_without_a_backup(iso, runs_dir, tmp_path):
     """A stick that can't hold the backup: repairs are worked out, but not written."""
     c, disk = broken(CASES[0], tmp_path)

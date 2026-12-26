@@ -13,13 +13,17 @@ import pytest
 
 from firmware import by_name
 from qemu import MENU, boot
-from test_diagnosis import DONE
+from test_diagnosis import DONE, needs
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "faults"))
 READY = r"REVIVE-HANDOFF: (?:ready|refused)[\s\S]*"
 BACK = r"REVIVE-HANDOFF: ready[\s\S]*REVIVE-HANDOFF: task=[\s\S]*"          # one round, there and back
 LISTED = r"REVIVE-(?:AI|DIAG):[\s\S]*" + DONE
 BIOS_MENU = "Automatic boot in"
+
+
+def windows(what):
+    return pytest.mark.parametrize("fw", [pytest.param(fw, marks=needs(f"/realwin/tools-{fw}-{what}.raw")) for fw in ("uefi", "bios")])
 
 
 def hand_over(fw, before=""):
@@ -33,8 +37,6 @@ def hand_over(fw, before=""):
 
 def run(fw, what, stick, runs_dir, tmp_path, rounds=1):
     base = f"/realwin/tools-{fw}-{what}.raw"
-    if not os.path.exists(base):
-        pytest.skip("needs a real Windows")
     disk = str(tmp_path / "disk.qcow2")
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-b", base, "-F", "raw", disk], check=True)
     keys = [(MENU, 0, "g")] if fw == "uefi" else [(BIOS_MENU, 1, "g"), (BIOS_MENU, 1, "ret")]
@@ -46,7 +48,7 @@ def run(fw, what, stick, runs_dir, tmp_path, rounds=1):
     return r, disk
 
 
-@pytest.mark.parametrize("fw", ["uefi", "bios"])
+@windows("dirty-broken")
 def test_there_and_back(fw, stick, runs_dir, tmp_path):
     r, _ = run(fw, "dirty-broken", stick, runs_dir, tmp_path)
     assert "REVIVE-FINDING: id=fs.ntfs_dirty" in r.text, r.tail()
@@ -56,7 +58,7 @@ def test_there_and_back(fw, stick, runs_dir, tmp_path):
     assert "id=fs.ntfs_dirty" not in after, after
 
 
-@pytest.mark.parametrize("fw", ["uefi", "bios"])
+@windows("stuck")
 def test_update_that_stops_windows(fw, stick, runs_dir, tmp_path):
     """The power failed during the update, so the newest changes are only in the drive's journal. In the BIOS disk that includes
     the update itself: the first round brings it to light, the second takes it back."""

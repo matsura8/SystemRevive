@@ -22,12 +22,17 @@ DISKS = [c for c in CASES if os.path.exists(f"{DIR}/{c.id}.raw")]
 DONE = r"REVIVE-DIAG: done[^\r\n]*[\r\n]"
 
 
+def needs(*files):
+    """Skip before the stick is copied for the test, not after."""
+    return pytest.mark.skipif(not all(map(os.path.exists, files)), reason="not built: " + ", ".join(files))
+
+
 def findings(text):
     return re.findall(r"REVIVE-FINDING: id=(\S+) severity=(\S+)", text)
 
 
 @pytest.mark.skipif(not glob.glob(f"{DIR}/*.raw"), reason="no broken disks built")
-@pytest.mark.parametrize("c", DISKS, ids=lambda c: c.id)
+@pytest.mark.parametrize("c", [pytest.param(c, id=c.id) for c in DISKS])
 def test_finds_fault(c, iso, runs_dir):
     disk = f"{DIR}/{c.id}.raw"
     # UEFI firmware (EDK II) repairs a GPT with one good copy by itself, before

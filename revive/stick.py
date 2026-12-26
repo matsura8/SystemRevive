@@ -122,6 +122,10 @@ def _usable(name: str, part: str) -> Iterator[str]:
     finally:
         os.sync()
         _run("losetup", "-d", loop)
+        # The kernel may let go a moment after losetup is done. Until then the next save would find the partition in use.
+        end = time.monotonic() + 10
+        while os.path.exists(f"/sys/block/{os.path.basename(loop)}/loop/backing_file") and time.monotonic() < end:
+            time.sleep(0.01)
 
 
 @contextlib.contextmanager

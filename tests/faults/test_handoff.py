@@ -184,6 +184,8 @@ def test_refused(pc):
 @pytest.fixture
 def locked_pc(tmp_path):
     """Windows behind BitLocker, its recovery system on the small partition that Windows makes for it."""
+    if not os.path.exists(f"{sealed.BITLOCKER}/xts.raw"):
+        pytest.skip("run make-bitlocker.ps1 on Windows first")
     loop_nodes()
     disk = str(tmp_path / "disk.raw")
     img = sealed.bitlocker(disk)

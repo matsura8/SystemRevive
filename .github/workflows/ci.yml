@@ -26,6 +26,8 @@ jobs:
     needs: unit
     steps:
       - uses: actions/checkout@v4
+      - name: Free disk space for the repaired disks (about 25 GB)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Load the drivers the tests need
         run: sudo modprobe -a xfs btrfs fuse loop dm-snapshot
       - name: Enable KVM

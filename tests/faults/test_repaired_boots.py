@@ -28,13 +28,13 @@ def tail(log):
     return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", log)[-600:]
 
 
-@pytest.mark.parametrize("c", GUESTS, ids=lambda c: c.id)
+@pytest.mark.parametrize("c", [pytest.param(c, id=c.id) for c in GUESTS])
 def test_boots(c):
     ok, log = boot(f"{DIR}/{c.id}.raw", c.firmware, timeout=240, stop=STOP)
     assert ok, tail(log)
 
 
-@pytest.mark.parametrize("c", LUKS, ids=lambda c: c.id)
+@pytest.mark.parametrize("c", [pytest.param(c, id=c.id) for c in LUKS])
 def test_encrypted_boots(c):
     ok, log = boot(f"{ENCRYPTED}/{c.id}.raw", "uefi", timeout=240, stop=STOP, phrase=PHRASE)
     assert "Please unlock disk" in log, tail(log)

@@ -19,6 +19,11 @@ lb config noauto \
   --architectures amd64 \
   --linux-flavours amd64 \
   --archive-areas "main contrib non-free-firmware" \
+  --mirror-bootstrap "http://snapshot.debian.org/archive/debian/$SNAPSHOT/" \
+  --mirror-chroot-security "http://snapshot.debian.org/archive/debian-security/$SNAPSHOT/" \
+  --mirror-binary "http://deb.debian.org/debian/" \
+  --mirror-binary-security "http://security.debian.org/" \
+  --apt-options "--yes -o Acquire::Retries=5 -o Acquire::Check-Valid-Until=false" \
   --security true \
   --updates true \
   --apt-recommends false \
@@ -34,6 +39,7 @@ lb config noauto \
   --checksums sha256 \
   --zsync false \
   --cache-packages true \
+  --apt-indices false \
   --iso-application "SystemRevive" \
   --iso-publisher "SystemRevive project" \
   --iso-volume "SYSTEMREVIVE" \

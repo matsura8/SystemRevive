@@ -36,7 +36,8 @@ Linux:
 make iso
 ```
 
-The ISO is written to `out/systemrevive-<edition>-<date>.iso` with a `.sha256` file.
+The ISO is written to `out/systemrevive-<edition>-<date>.iso` with a `.sha256` file. The date is that of the last commit:
+the same source gives the same ISO ([docs/reproducible.md](docs/reproducible.md)).
 
 ## Testing
 

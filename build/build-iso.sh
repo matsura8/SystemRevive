@@ -15,22 +15,27 @@ case "$EDITION" in
   *) echo "unknown edition: $EDITION" >&2; exit 2 ;;
 esac
 
-echo "==> SystemRevive build: edition=$EDITION live-build=$(dpkg-query -W -f='${Version}' live-build)"
+# The date of everything that is made here: that of the last commit, or without one that of the Debian packages.
+SNAPTIME=$(date -ud "${SNAPSHOT:0:4}-${SNAPSHOT:4:2}-${SNAPSHOT:6:2} ${SNAPSHOT:9:2}:${SNAPSHOT:11:2}:${SNAPSHOT:13:2}" +%s)
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$SNAPTIME}" TZ=UTC
+umask 022
 
-# Fresh copy of the live-build config into the work area. The chroot and apt
-# cache under $WORK/cache are kept between runs to speed up rebuilds.
+echo "==> SystemRevive build: edition=$EDITION date=$(date -ud "@$SOURCE_DATE_EPOCH" +%FT%TZ) packages=$SNAPSHOT live-build=$(dpkg-query -W -f='${Version}' live-build)"
+
+# Fresh copy of the live-build config into the work area. The apt
+# cache under $WORK/cache is kept between runs to speed up rebuilds.
 mkdir -p "$WORK"
-rsync -a --delete \
+rsync -a --checksum --delete \
   --exclude=/cache --exclude=/chroot --exclude=/binary --exclude=/.build \
   "$SRC/build/live-build/" "$WORK/"
 
 # Install the revive Python package and its launcher into the image.
 PYDEST="$WORK/config/includes.chroot/usr/lib/python3/dist-packages"
 mkdir -p "$PYDEST"
-rsync -a --delete --exclude=__pycache__ "$SRC/revive/" "$PYDEST/revive/"
+rsync -a --checksum --delete --exclude=__pycache__ "$SRC/revive/" "$PYDEST/revive/"
 SHARE="$WORK/config/includes.chroot/usr/share/systemrevive"
 mkdir -p "$SHARE"
-rsync -a --delete "$SRC/kb/" "$SHARE/kb/"
+rsync -a --checksum --delete "$SRC/kb/" "$SHARE/kb/"
 
 # The AI: its program inside the system, the models as plain files on the stick, where
 # only the parts in use are read into memory. /llama and /models are optional mounts.
@@ -38,7 +43,7 @@ LLAMADEST="$WORK/config/includes.chroot/usr/lib/systemrevive/llama"
 MODELDEST="$WORK/config/includes.binary/models"
 mkdir -p "$LLAMADEST" "$MODELDEST"
 if [ -x /llama/llama-server ]; then
-  rsync -a --delete --exclude=llama-bench --exclude=llama-quantize --exclude='libllama-bench*' --exclude='libllama-quantize*' \
+  rsync -a --checksum --delete --exclude=llama-bench --exclude=llama-quantize --exclude='libllama-bench*' --exclude='libllama-quantize*' \
     /llama/ "$LLAMADEST/"
   python3 -I "$SRC/model/fetch.py" --place "$EDITION" /models "$MODELDEST"
 else
@@ -55,14 +60,19 @@ if [ "$EDITION" = "libre" ]; then
 fi
 echo "$EDITION" > "$WORK/config/includes.chroot/etc/systemrevive-edition"
 # A PC clock that is earlier than this was reset (empty CMOS battery).
-date +%s > "$WORK/config/includes.chroot/etc/systemrevive-build"
+echo "$SOURCE_DATE_EPOCH" > "$WORK/config/includes.chroot/etc/systemrevive-build"
 
 # In BIOS mode a stick is the first disk itself. This starts the second one from the stick's menu.
 cp /usr/lib/syslinux/modules/bios/chain.c32 "$WORK/config/bootloaders/isolinux/"
 
-# Files from a Windows checkout lose their exec bits; restore them.
-chmod +x "$WORK"/auto/* "$WORK"/config/hooks/live/* \
-         "$WORK"/config/includes.chroot/usr/bin/* 2>/dev/null || true
+# Checkouts differ in dates and owners, and on Windows every file looks executable.
+chown -R 0:0 "$WORK/auto" "$WORK/config"
+find "$WORK/auto" "$WORK/config" -type d -exec chmod 755 {} +
+find "$WORK/auto" "$WORK/config" -type f -exec chmod 644 {} +
+chmod 755 "$WORK"/auto/* "$WORK"/config/hooks/live/* "$WORK"/config/includes.chroot/usr/bin/* \
+          "$WORK"/config/includes.chroot/usr/lib/live/boot/*
+[ ! -e "$LLAMADEST/llama-server" ] || chmod 755 "$LLAMADEST/llama-server"
+find "$WORK/config" -exec touch -hd "@$SOURCE_DATE_EPOCH" {} +
 
 cd "$WORK"
 export SYSTEMREVIVE_EDITION="$EDITION"
@@ -70,7 +80,14 @@ export SYSTEMREVIVE_EDITION="$EDITION"
 # packages in $WORK/cache are reused.
 lb clean >/dev/null 2>&1 || true
 lb config
-lb build 2>&1 | tee build.log
+# Like "lb build", but it unpacks the base system anew: a kept one could be from another state of Debian.
+{
+  lb bootstrap_debootstrap
+  lb bootstrap_cache save
+  lb chroot
+  lb installer
+  lb binary
+} 2>&1 | tee build.log
 
 ISO=$(ls -1 "$WORK"/*.iso 2>/dev/null | head -n1 || true)
 if [ -z "$ISO" ]; then
@@ -79,7 +96,7 @@ if [ -z "$ISO" ]; then
 fi
 
 mkdir -p "$OUT"
-NAME="systemrevive-${EDITION}-$(date -u +%Y%m%d).iso"
+NAME="systemrevive-${EDITION}-$(date -ud "@$SOURCE_DATE_EPOCH" +%Y%m%d).iso"
 SUM=$(sha256sum < "$ISO" | cut -d' ' -f1)
 echo "$SUM  $NAME" > "$OUT/$NAME.sha256"
 cp build.log "$OUT/${NAME%.iso}.build.log"

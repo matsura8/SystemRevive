@@ -9,7 +9,7 @@ DEV_IMAGE   := systemrevive-dev
 FIXTURES    := systemrevive-fixtures
 KVM := $(shell [ -w /dev/kvm ] && echo --device /dev/kvm)
 
-.PHONY: iso images ai test-ai test-unit test-vm test clean-cache guests test-faults test-repairs test-windows-tools broken-guests test-stops-boot
+.PHONY: iso images ai test-ai test-unit test-vm test clean-cache guests test-faults test-repairs test-windows-tools broken-guests test-stops-boot test-reproducible
 
 images:
 	$(DOCKER) build -t $(BUILD_IMAGE) -f build/Containerfile build
@@ -25,7 +25,7 @@ ai: images
 # make iso AI= builds one without the AI
 AI ?= ai
 iso: images $(AI)
-	$(DOCKER) run --rm --privileged \
+	$(DOCKER) run --rm --privileged -e SOURCE_DATE_EPOCH="$$(git log -1 --format=%ct 2>/dev/null)" \
 	  -v "$(CURDIR)":/src -v systemrevive-build:/build \
 	  $(if $(AI),-v systemrevive-llama:/llama:ro -v systemrevive-models:/models:ro) \
 	  $(BUILD_IMAGE) $(EDITION)
@@ -39,6 +39,10 @@ test-vm: images
 	  python3 -m pytest -v -n $(JOBS) tests/vm $(PYTEST_ARGS)
 
 test: test-unit test-faults test-vm
+
+# Does the same source give the same ISO? (docs/reproducible.md)
+test-reproducible:
+	bash scripts/reproducible.sh
 
 # Release gate for the AI: better than the rules on cases it was never tuned on, nothing harmful
 test-ai: ai

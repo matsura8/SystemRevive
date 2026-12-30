@@ -582,6 +582,11 @@ too: the 48-digit key crosses the restart in two halves, one on the PC and one o
 recovery system now goes to the PC's recovery partition when the Windows drive is damaged or encrypted. Tested with one real Windows 11 (build 26200) and a
 virtual TPM. See [docs/repair.md](docs/repair.md). Open: Secure Boot (PCR 7), TPM with a PIN, a real PC.
 
+**Phase 5, first part (2026-12-29).** The same source gives the same ISO: two full builds, one from a Windows folder with an old cache and one
+from a Linux folder from nothing, were the same byte for byte. All Debian packages now come from one dated state, which has to be moved
+forward by hand for security updates. See [docs/reproducible.md](docs/reproducible.md). Open: the comparison between different PCs; the
+fine-tuned model isn't published, so a Standard ISO built elsewhere still differs in that file.
+
 *Finding:* UEFI firmware based on EDK II repairs a GPT with one good copy by itself at power-on. Phase 2 must read the
 table again right before repairing it.
 

@@ -1,0 +1,10 @@
+#!/bin/sh
+# What packages make up or put aside while they are installed, different in every build (docs/reproducible.md).
+set -e
+
+# Random names of this computer for NVMe over a network. All sticks would share them; local drives don't need them.
+rm -f /etc/nvme/hostid /etc/nvme/hostnqn
+
+# apt's own notes. The setting keeps the later steps of the build from writing them again.
+printf 'Dir::Cache::pkgcache "";\nDir::Cache::srcpkgcache "";\n' > /etc/apt/apt.conf.d/90no-pkgcache
+rm -f /var/cache/apt/pkgcache.bin /var/cache/apt/srcpkgcache.bin

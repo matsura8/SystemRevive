@@ -1,7 +1,12 @@
 # Build environment for the SystemRevive ISO.
 # Run privileged: live-build needs chroot, mounts and loop devices.
-ARG DEBIAN_TAG=trixie
-FROM debian:${DEBIAN_TAG}
+# Everything comes from this one state of Debian: the same source always gives the same result (docs/reproducible.md).
+ARG DEBIAN=debian:trixie-20261218@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
+FROM ${DEBIAN}
+ARG SNAPSHOT=20261228T000000Z
+RUN sed -i "s|http://deb.debian.org/debian|http://snapshot.debian.org/archive/debian|; s|^URIs:.*|&/$SNAPSHOT|" /etc/apt/sources.list.d/debian.sources \
+ && printf 'Acquire::Check-Valid-Until "false";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/90snapshot
+ENV SNAPSHOT=${SNAPSHOT}
 
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8
 

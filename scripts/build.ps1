@@ -34,7 +34,8 @@ if (-not $NoAI) {
 
 # The chroot is built in a Docker volume: Windows drives can't hold device
 # nodes or Linux permissions.
-docker run --rm --privileged `
+$date = git -C $repo log -1 --format=%ct 2>$null       # without git: the date of the Debian packages
+docker run --rm --privileged -e "SOURCE_DATE_EPOCH=$date" `
     -v "${repo}:/src" -v systemrevive-build:/build @ai `
     systemrevive-build $Edition
 if ($LASTEXITCODE -eq 3) {
